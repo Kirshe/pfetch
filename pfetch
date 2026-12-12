@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# GitHub profiles, straight to your terminal. Requires Bash 3.2+, curl and jq.
+set -euo pipefail
+umask 077
+
+VERSION=0.1.0
+die() { printf 'pfetch: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'pfetch: %s\n' "$*" >&2; }
+usage() {
+    cat <<'EOF'
+Usage: pfetch [github] <username|https://github.com/username> [options]
+
+Show a GitHub profile with an optional terminal avatar.
+
+  --image MODE    auto (default), ascii, sixel, or none
+  --no-image      Show only profile text
+  --json          Output the GitHub API response as JSON (no image)
+  --refresh       Ignore the cached response
+  --offline       Use a cached profile and avatar without network requests
+  --help, -h      Show help
+  --version      Show version
+
+Examples:
+  pfetch torvalds
+  pfetch github octocat --image ascii
+  pfetch https://github.com/octocat --json
+
+Environment:
+  GITHUB_TOKEN       Optional token; sent only to api.github.com
+  XDG_CACHE_HOME     Cache parent directory (default: ~/.cache)
+  PFETCH_CACHE_TTL   Profile freshness in seconds (default: 3600)
+
+curl and jq are required. chafa is optional for avatars (1.14+ recommended).
+Image output is disabled when stdout is redirected or TERM=dumb.
+LinkedIn public username lookup is not supported by its standard API.
+EOF
+}
+
+image_mode=auto
+json=false
+refresh=false
+offline=false
+target=
+provider=github
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --version) printf 'pfetch %s\n' "$VERSION"; exit 0 ;;
+        --image)
+            [ "$#" -ge 2 ] || die '--image requires auto, ascii, sixel, or none'
+            image_mode=$2; shift ;;
+        --no-image) image_mode=none ;;
+        --json) json=true ;;
+        --refresh) refresh=true ;;
+        --offline) offline=true ;;
+        github|linkedin)
+            [ -z "$target" ] || die 'provide one profile only'
+            provider=$1 ;;
+        -*) die "unknown option: $1 (see --help)" ;;
+        *) [ -z "$target" ] || die 'provide one profile only'; target=$1 ;;
+    esac
+    shift
+done
+case "$image_mode" in auto|ascii|sixel|none) ;; *) die 'invalid --image mode (use auto, ascii, sixel, or none)' ;; esac
+[ "$refresh" = false ] || [ "$offline" = false ] || die '--refresh and --offline cannot be combined'
+case "$target" in *linkedin.com/*) provider=linkedin ;; esac
+[ "$provider" = github ] || die 'LinkedIn requires an authenticated integration; public profile lookup is unavailable. Use a GitHub username for this release.'
+[ -n "$target" ] || { usage >&2; exit 1; }
+case "$target" in https://github.com/*) target=${target#https://github.com/}; target=${target%/} ;; esac
+[[ "$target" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,38})$ ]] || die 'expected a GitHub username or https://github.com/username'
+username=$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')
+for dependency in curl jq; do command -v "$dependency" >/dev/null 2>&1 || die "missing dependency: $dependency"; done
+ttl=${PFETCH_CACHE_TTL:-3600}
+[[ "$ttl" =~ ^[0-9]{1,8}$ ]] || die 'PFETCH_CACHE_TTL must be an integer between 0 and 99999999'
+ttl=$((10#$ttl))
+
+cache_parent=${XDG_CACHE_HOME:-${HOME:?HOME or XDG_CACHE_HOME must be set}/.cache}
+cache_dir=$cache_parent/pfetch/github/$username
+mkdir -p "$cache_dir" || die 'cannot create cache directory'
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/pfetch.XXXXXXXX") || die 'cannot create temporary directory'
+trap 'rm -rf -- "$work_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+profile=$cache_dir/profile.json
+valid_profile() {
+    jq -e 'type == "object" and (.login | type == "string") and (.id | type == "number")' "$1" >/dev/null 2>&1
+}
+cached=false
+if [ -f "$profile" ] && valid_profile "$profile"; then cached=true; fi
+now=$(date +%s)
+fetched=0
+if [ -f "$cache_dir/fetched-at" ]; then
+    read -r fetched < "$cache_dir/fetched-at" || fetched=0
+    [[ "$fetched" =~ ^[0-9]{1,12}$ ]] || fetched=0
+    fetched=$((10#$fetched))
+fi
+if [ "$offline" = true ]; then
+    [ "$cached" = true ] || die "no cached profile for $username; fetch it online first"
+    warn 'offline: displaying cached profile (may be stale)'
+elif [ "$refresh" = true ] || [ "$cached" = false ] || [ "$((now - fetched))" -ge "$ttl" ] || [ "$fetched" -gt "$now" ]; then
+    request=(--silent --show-error --location --proto '=https' --proto-redir '=https'
+        --connect-timeout 5 --max-time 20 --max-filesize 2097152
+        --user-agent "pfetch/$VERSION" --header 'Accept: application/vnd.github+json')
+    # Header goes through stdin, keeping credentials out of curl's argument list.
+    auth_header=
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        [[ "$GITHUB_TOKEN" != *$'\n'* && "$GITHUB_TOKEN" != *$'\r'* ]] || die 'GITHUB_TOKEN contains a newline'
+        auth_header="Authorization: Bearer $GITHUB_TOKEN"
+        request+=(--header @-)
+    fi
+    # Avoid redirects for authenticated API requests; the endpoint is canonical.
+    request+=(--max-redirs 0)
+    if ! status=$(printf '%s\n' "$auth_header" | curl "${request[@]}" --output "$work_dir/profile.json" --write-out '%{http_code}' "https://api.github.com/users/$username"); then
+        die 'GitHub request failed; retry or use --offline if this profile is cached'
+    fi
+    case "$status" in
+        200) valid_profile "$work_dir/profile.json" || die 'GitHub returned an invalid profile' ;;
+        404) die "GitHub profile not found: $username" ;;
+        401) die 'GitHub rejected GITHUB_TOKEN' ;;
+        403|429) die 'GitHub denied the request or its rate limit was reached; retry later, set GITHUB_TOKEN, or use --offline' ;;
+        *) die "GitHub returned HTTP $status" ;;
+    esac
+    # Atomic replacements keep concurrent invocations from reading partial files.
+    staging=$(mktemp "$cache_dir/.profile.XXXXXXXX")
+    cp "$work_dir/profile.json" "$staging"
+    mv -f "$staging" "$profile"
+    staging=$(mktemp "$cache_dir/.time.XXXXXXXX")
+    printf '%s\n' "$now" > "$staging"
+    mv -f "$staging" "$cache_dir/fetched-at"
+fi
+if [ "$json" = true ]; then jq . "$profile"; exit 0; fi
+
+# Never interpret remote text as a format string or allow it to inject terminal controls.
+jq -r '
+    def clean: tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; " ")
+        | gsub("[\u202a-\u202e\u2066-\u2069]"; "") | .[0:300];
+    def field($label; $value):
+        if $value == null or $value == "" then empty else $label + ($value | clean) end;
+    ((.name // .login) | clean) + " @" + (.login | clean),
+    "------------------------------",
+    field("Bio:       "; .bio),
+    field("Company:   "; .company),
+    field("Location:  "; .location),
+    field("Website:   "; .blog),
+    field("Repos:     "; .public_repos),
+    field("Followers: "; .followers),
+    field("Following: "; .following),
+    field("Joined:    "; (.created_at // "" | split("T")[0])),
+    "GitHub:    https://github.com/" + (.login | clean)
+' "$profile" > "$work_dir/text"
+
+if [ ! -t 1 ] || [ "${TERM:-dumb}" = dumb ]; then image_mode=none; fi
+if [ "$image_mode" != none ] && ! command -v chafa >/dev/null 2>&1; then
+    warn 'install chafa to display avatars; showing text only'
+    image_mode=none
+fi
+if [ "$image_mode" = none ]; then cat "$work_dir/text"; exit 0; fi
+
+avatar_url=$(jq -r '.avatar_url // empty' "$profile")
+avatar=$cache_dir/avatar
+cached_url=
+if [ -f "$cache_dir/avatar-url" ]; then cached_url=$(cat "$cache_dir/avatar-url"); fi
+if [ "$offline" = false ] && { [ ! -s "$avatar" ] || [ "$cached_url" != "$avatar_url" ] || [ "$refresh" = true ]; }; then
+    # Restrict remote avatar downloads to GitHub's image host; no API credentials here.
+    case "$avatar_url" in
+        https://avatars.githubusercontent.com/*)
+            if curl --silent --show-error --fail --proto '=https' --connect-timeout 5 --max-time 15 \
+                --max-filesize 5242880 --output "$work_dir/avatar" "$avatar_url"; then
+                staging=$(mktemp "$cache_dir/.avatar.XXXXXXXX")
+                cp "$work_dir/avatar" "$staging"
+                mv -f "$staging" "$avatar"
+                staging=$(mktemp "$cache_dir/.url.XXXXXXXX")
+                printf '%s\n' "$avatar_url" > "$staging"
+                mv -f "$staging" "$cache_dir/avatar-url"
+                cached_url=$avatar_url
+            else warn 'avatar download failed; showing profile text'; fi ;;
+    esac
+fi
+if [ ! -s "$avatar" ] || [ "$cached_url" != "$avatar_url" ]; then cat "$work_dir/text"; exit 0; fi
+
+columns=$(tput cols 2>/dev/null || printf '80')
+rows=$(tput lines 2>/dev/null || printf '24')
+if ! [[ "$columns" =~ ^[0-9]{1,4}$ ]] || [ "$columns" -le 0 ]; then columns=80; fi
+if ! [[ "$rows" =~ ^[0-9]{1,4}$ ]] || [ "$rows" -le 0 ]; then rows=24; fi
+avatar_width=30
+avatar_height=15
+[ "$columns" -ge 34 ] || avatar_width=$((columns > 2 ? columns - 2 : 1))
+[ "$rows" -ge 19 ] || avatar_height=$((rows > 4 ? rows - 4 : 1))
+render=(--animate off --size "${avatar_width}x${avatar_height}" --symbols ascii --colors none)
+case "$image_mode" in
+    ascii) render+=(--format symbols --probe off) ;;
+    sixel) render+=(--format sixels --colors full --probe off) ;;
+    auto)
+        # chafa selects native graphics from the terminal environment. Avoid
+        # probing here: stdout is captured, so replies would not reach chafa.
+        render+=(--probe off --colors full) ;;
+esac
+render_ascii() {
+    chafa --animate off --size "${avatar_width}x${avatar_height}" --format symbols \
+        --symbols ascii --colors none --probe off "$avatar" > "$work_dir/render" 2>/dev/null
+}
+if ! chafa "${render[@]}" "$avatar" > "$work_dir/render" 2> "$work_dir/chafa-error"; then
+    warn 'avatar rendering failed; falling back to ASCII'
+    if ! render_ascii; then
+        cat "$work_dir/text"; exit 0
+    fi
+elif [ "$image_mode" = auto ] && ! LC_ALL=C grep -Eq $'\033(P|_|\\])' "$work_dir/render"; then
+    # Native protocols keep full color; the symbol fallback is plain ASCII so
+    # it can be aligned by padding, without ANSI cursor or color sequences.
+    if ! render_ascii; then cat "$work_dir/text"; exit 0; fi
+fi
+
+# ASCII can be combined line by line without cursor manipulation.
+# Native image streams use reserved screen space and saved cursor positioning.
+text_width=$((columns - avatar_width - 4))
+# Count non-ASCII code points conservatively as two columns. This keeps wide
+# glyphs within the viewport without splitting UTF-8 byte sequences.
+wrap_text() {
+    jq -Rr --argjson limit "$text_width" '
+        reduce explode[] as $c ({line: "", width: 0, lines: []};
+            (if $c < 128 then 1 else 2 end) as $w |
+            if .width + $w > $limit then
+                .lines += [.line] | .line = "" | .width = 0
+            else . end |
+            .line += ([$c] | implode) | .width += $w)
+        | (.lines[], .line)
+    ' "$work_dir/text" > "$work_dir/wrapped"
+}
+if [ "$text_width" -lt 35 ]; then
+    cat "$work_dir/render"
+    printf '\n'
+    cat "$work_dir/text"
+elif ! LC_ALL=C grep -q $'\033' "$work_dir/render"; then
+    wrap_text
+    exec 3< "$work_dir/render" 4< "$work_dir/wrapped"
+    while :; do
+        left= right= left_ok=false right_ok=false
+        if IFS= read -r left <&3; then left_ok=true; fi
+        if IFS= read -r right <&4; then right_ok=true; fi
+        [ "$left_ok" = true ] || [ "$right_ok" = true ] || break
+        printf '%-*s   %s\n' "$avatar_width" "$left" "$right"
+    done
+    exec 3<&- 4<&-
+else
+    wrap_text
+    text_height=$(wc -l < "$work_dir/wrapped")
+    block_height=$avatar_height
+    [ "$text_height" -le "$block_height" ] || block_height=$text_height
+    if [ "$block_height" -gt "$((rows - 2))" ]; then
+        cat "$work_dir/render"; printf '\n'; cat "$work_dir/text"
+    else
+        # Reserve space first so scrolling cannot invalidate the saved position.
+        for ((i=0; i<block_height; i++)); do printf '\n'; done
+        printf '\033[%sA\r\0337' "$block_height"
+        cat "$work_dir/render"
+        printf '\0338'
+        while IFS= read -r line; do
+            printf '\033[%sC%s\r\n' "$((avatar_width + 3))" "$line"
+        done < "$work_dir/wrapped"
+        printf '\0338\033[%sB\r' "$block_height"
+    fi
+fi
