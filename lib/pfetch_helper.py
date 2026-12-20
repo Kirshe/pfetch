@@ -5,7 +5,7 @@ import json
 import re
 import sys
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 PROG = 'pfetch'
 
@@ -436,14 +436,22 @@ class LinkedInParser(HTMLParser):
             return
         if low.startswith(('javascript:', 'data:', '#')):
             return
-        if self._in_section('contact'):
-            add_unique(self.links, clean(href, 500, collapse=True))
+        if href.startswith(('//',)):
+            href = 'https:' + href
+        if not href.startswith(('http://', 'https://')):
             return
-        if href.startswith(('http://', 'https://', '//')):
-            candidate = 'https:' + href if href.startswith('//') else href
-            host = (urlparse(candidate).hostname or '').lower()
-            if is_social_host(host):
-                add_unique(self.links, clean(candidate, 500, collapse=True))
+        parsed_href = urlparse(href)
+        host = (parsed_href.hostname or '').lower()
+        if host == 'linkedin.com' or host.endswith('.linkedin.com'):
+            # LinkedIn wraps outbound links in /redir/redirect?url=...; other
+            # linkedin.com links are site navigation, recommendations or CTAs.
+            if parsed_href.path.rstrip('/') == '/redir/redirect':
+                target = (parse_qs(parsed_href.query).get('url') or [''])[0]
+                if target.startswith(('http://', 'https://')):
+                    add_unique(self.links, clean(target, 500, collapse=True))
+            return
+        if self._in_section('contact') or is_social_host(host):
+            add_unique(self.links, clean(href, 500, collapse=True))
 
     def handle_data(self, data):
         if self.script is not None:
@@ -604,6 +612,8 @@ def text_value(value, limit=300):
     if value is None:
         return None
     cleaned = clean(value, limit, collapse=True)
+    if cleaned.lower() in ('-', '--', '—', '–', 'n/a', 'none', 'null'):
+        return None
     return cleaned or None
 
 
@@ -793,18 +803,23 @@ def parse_linkedin_html(raw, profile_url=''):
                 break
     if website:
         links = [link for link in links if link != website]
+    location = parser.location or ''
+    if location and (len(location) > 120 or any(marker in location.lower()
+                                                for marker in ('contact info', 'sign in', 'join now'))):
+        location = ''
+    location = location or ld['location'] or None
     doc = {
         'url': profile_url or ld['url'] or '',
         'name': parser.name or ld['name'] or None,
         'headline': parser.headline or ld['headline'] or None,
-        'location': parser.location or ld['location'] or None,
+        'location': location,
         'about': parser.about or ld['description'] or None,
         'experiences': experiences,
         'education': education,
         'email': emails[0] if emails else None,
         'phone': phones[0] if phones else None,
         'website': website,
-        'links': links,
+        'links': links[:30],
     }
     if not any((doc['name'], doc['headline'], doc['location'], doc['about'],
                 doc['experiences'], doc['education'],
