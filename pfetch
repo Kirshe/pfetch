@@ -1,47 +1,79 @@
 #!/usr/bin/env bash
-# GitHub profiles, straight to your terminal. Requires Bash 3.2+, curl and jq.
+# Profiles straight to your terminal: GitHub, LinkedIn, websites, HTML export.
+# Requires Bash 3.2+, curl, jq and python3.
 set -euo pipefail
 umask 077
 
-VERSION=0.1.0
+VERSION=0.2.0
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
+helper=${PFETCH_HELPER:-$script_dir/lib/pfetch_helper.py}
+
 die() { printf 'pfetch: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'pfetch: %s\n' "$*" >&2; }
 usage() {
     cat <<'EOF'
-Usage: pfetch [github] <username|https://github.com/username> [options]
+Usage:
+  pfetch [github] <username|https://github.com/username> [options]
+  pfetch linkedin <https://www.linkedin.com/in/name> [--json]
+  pfetch linkedin --linkedin-json FILE [--json]
+  pfetch website <url> [--json]
+  pfetch show <username> [--linkedin URL] [--website URL] [--linkedin-json FILE] [options]
+  pfetch export <username> [--linkedin URL] [--website URL] [--linkedin-json FILE] --html FILE
 
-Show a GitHub profile with an optional terminal avatar.
+Show public profile information with an optional terminal avatar, merged
+profile output, or a self-contained static HTML export.
 
-  --image MODE    auto (default), ascii, sixel, or none
-  --no-image      Show only profile text
-  --json          Output the GitHub API response as JSON (no image)
-  --refresh       Ignore the cached response
-  --offline       Use a cached profile and avatar without network requests
-  --help, -h      Show help
-  --version      Show version
+Commands:
+  github     GitHub profile (default when given a username or GitHub URL)
+  linkedin   Public LinkedIn profile (live public page or --linkedin-json)
+  website    Page title, description and contact links
+  show       Merge GitHub with optional LinkedIn and website data
+  export     Write the merged profile as one self-contained HTML file
+
+Options:
+  --linkedin URL        LinkedIn public profile URL (show/export)
+  --website URL         Personal website URL (show/export)
+  --linkedin-json FILE  Supply LinkedIn profile data from a JSON file
+  --html FILE           Output file for export (required)
+  --image MODE          auto (default), ascii, sixel, or none (GitHub command)
+  --no-image            Show only profile text (GitHub command)
+  --json                Output machine-readable JSON
+  --refresh             Ignore the cached GitHub response
+  --offline             GitHub: use cache only; show/export: skip network sources
+  --help, -h            Show help
+  --version             Show version
 
 Examples:
   pfetch torvalds
   pfetch github octocat --image ascii
-  pfetch https://github.com/octocat --json
+  pfetch linkedin https://www.linkedin.com/in/example
+  pfetch website https://example.com
+  pfetch show octocat --linkedin https://www.linkedin.com/in/example --website https://example.com
+  pfetch export octocat --linkedin-json linkedin.json --html profile.html
 
 Environment:
   GITHUB_TOKEN       Optional token; sent only to api.github.com
   XDG_CACHE_HOME     Cache parent directory (default: ~/.cache)
   PFETCH_CACHE_TTL   Profile freshness in seconds (default: 3600)
 
-curl and jq are required. chafa is optional for avatars (1.14+ recommended).
-Image output is disabled when stdout is redirected or TERM=dumb.
-LinkedIn public username lookup is not supported by its standard API.
+curl, jq and python3 are required. chafa is optional for GitHub avatars
+(1.14+ recommended). Image output is disabled when stdout is redirected or
+TERM=dumb. LinkedIn's User Agreement prohibits automated scraping; use live
+LinkedIn lookups only where you accept that risk, or pass --linkedin-json.
 EOF
 }
 
+command=
+target=
+linkedin_url=
+website_url=
+linkedin_json=
+html_out=
 image_mode=auto
 json=false
 refresh=false
 offline=false
-target=
-provider=github
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
@@ -53,101 +85,318 @@ while [ "$#" -gt 0 ]; do
         --json) json=true ;;
         --refresh) refresh=true ;;
         --offline) offline=true ;;
-        github|linkedin)
-            [ -z "$target" ] || die 'provide one profile only'
-            provider=$1 ;;
+        --linkedin)
+            [ "$#" -ge 2 ] || die '--linkedin requires a URL'
+            linkedin_url=$2; shift ;;
+        --website)
+            [ "$#" -ge 2 ] || die '--website requires a URL'
+            website_url=$2; shift ;;
+        --linkedin-json)
+            [ "$#" -ge 2 ] || die '--linkedin-json requires a file'
+            linkedin_json=$2; shift ;;
+        --html)
+            [ "$#" -ge 2 ] || die '--html requires an output file'
+            html_out=$2; shift ;;
         -*) die "unknown option: $1 (see --help)" ;;
-        *) [ -z "$target" ] || die 'provide one profile only'; target=$1 ;;
+        *)
+            if [ -z "$command" ] && [ -z "$target" ]; then
+                case "$1" in
+                    github|linkedin|website|show|export) command=$1 ;;
+                    *) target=$1 ;;
+                esac
+            else
+                [ -z "$target" ] || die 'provide one profile only'
+                target=$1
+            fi ;;
     esac
     shift
 done
+
 case "$image_mode" in auto|ascii|sixel|none) ;; *) die 'invalid --image mode (use auto, ascii, sixel, or none)' ;; esac
 [ "$refresh" = false ] || [ "$offline" = false ] || die '--refresh and --offline cannot be combined'
-case "$target" in *linkedin.com/*) provider=linkedin ;; esac
-[ "$provider" = github ] || die 'LinkedIn requires an authenticated integration; public profile lookup is unavailable. Use a GitHub username for this release.'
-[ -n "$target" ] || { usage >&2; exit 1; }
-case "$target" in https://github.com/*) target=${target#https://github.com/}; target=${target%/} ;; esac
-[[ "$target" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,38})$ ]] || die 'expected a GitHub username or https://github.com/username'
-username=$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')
-for dependency in curl jq; do command -v "$dependency" >/dev/null 2>&1 || die "missing dependency: $dependency"; done
-ttl=${PFETCH_CACHE_TTL:-3600}
-[[ "$ttl" =~ ^[0-9]{1,8}$ ]] || die 'PFETCH_CACHE_TTL must be an integer between 0 and 99999999'
-ttl=$((10#$ttl))
 
-cache_parent=${XDG_CACHE_HOME:-${HOME:?HOME or XDG_CACHE_HOME must be set}/.cache}
-cache_dir=$cache_parent/pfetch/github/$username
-mkdir -p "$cache_dir" || die 'cannot create cache directory'
+if [ -z "$command" ]; then
+    case "$target" in
+        *linkedin.com/*) command=linkedin ;;
+        *) command=github ;;
+    esac
+fi
+
+case "$command" in
+    github)
+        [ -n "$target" ] || { usage >&2; exit 1; }
+        if [ -n "$linkedin_url" ] || [ -n "$website_url" ] || [ -n "$linkedin_json" ] || [ -n "$html_out" ]; then
+            die '--linkedin, --website, --linkedin-json and --html are only valid with show or export'
+        fi
+        case "$target" in *linkedin.com/*) die 'use the linkedin command for LinkedIn URLs' ;; esac
+        case "$target" in https://github.com/*) target=${target#https://github.com/}; target=${target%/} ;; esac
+        [[ "$target" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,38})$ ]] || die 'expected a GitHub username or https://github.com/username'
+        username=$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')
+        ;;
+    linkedin)
+        if [ -n "$linkedin_json" ] && [ -n "$target" ]; then
+            die 'provide either a LinkedIn URL or --linkedin-json, not both'
+        fi
+        if [ -n "$linkedin_url" ] || [ -n "$website_url" ] || [ -n "$html_out" ]; then
+            die 'options --linkedin, --website and --html are only valid with show or export'
+        fi
+        if [ -z "$target" ] && [ -z "$linkedin_json" ]; then
+            die 'expected a LinkedIn public profile URL or --linkedin-json FILE'
+        fi
+        if [ "$offline" = true ] && [ -z "$linkedin_json" ]; then
+            die '--offline is not supported for live LinkedIn lookups'
+        fi
+        ;;
+    website)
+        [ -n "$target" ] || { usage >&2; exit 1; }
+        if [ -n "$linkedin_url" ] || [ -n "$website_url" ] || [ -n "$linkedin_json" ] || [ -n "$html_out" ]; then
+            die 'options --linkedin, --website, --linkedin-json and --html are only valid with show or export'
+        fi
+        [ "$offline" = false ] || die '--offline is not supported for website lookups'
+        ;;
+    show)
+        [ -n "$target" ] || { usage >&2; exit 1; }
+        [ -z "$html_out" ] || die '--html is only valid with export'
+        if [ -n "$linkedin_url" ] && [ -n "$linkedin_json" ]; then
+            die 'provide either --linkedin or --linkedin-json, not both'
+        fi
+        case "$target" in *linkedin.com/*) die 'expected a GitHub username or https://github.com/username' ;; esac
+        case "$target" in https://github.com/*) target=${target#https://github.com/}; target=${target%/} ;; esac
+        [[ "$target" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,38})$ ]] || die 'expected a GitHub username or https://github.com/username'
+        username=$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')
+        ;;
+    export)
+        [ -n "$target" ] || { usage >&2; exit 1; }
+        [ -n "$html_out" ] || die 'export requires --html FILE'
+        [ "$json" = false ] || die '--json cannot be combined with export'
+        if [ -n "$linkedin_url" ] && [ -n "$linkedin_json" ]; then
+            die 'provide either --linkedin or --linkedin-json, not both'
+        fi
+        case "$target" in *linkedin.com/*) die 'expected a GitHub username or https://github.com/username' ;; esac
+        case "$target" in https://github.com/*) target=${target#https://github.com/}; target=${target%/} ;; esac
+        [[ "$target" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,38})$ ]] || die 'expected a GitHub username or https://github.com/username'
+        username=$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')
+        ;;
+esac
+
+for dependency in curl jq python3; do
+    command -v "$dependency" >/dev/null 2>&1 || die "missing dependency: $dependency"
+done
+[ -f "$helper" ] || die "missing helper module: $helper"
+
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/pfetch.XXXXXXXX") || die 'cannot create temporary directory'
 trap 'rm -rf -- "$work_dir"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-profile=$cache_dir/profile.json
+
 valid_profile() {
     jq -e 'type == "object" and (.login | type == "string") and (.id | type == "number")' "$1" >/dev/null 2>&1
 }
-cached=false
-if [ -f "$profile" ] && valid_profile "$profile"; then cached=true; fi
-now=$(date +%s)
-fetched=0
-if [ -f "$cache_dir/fetched-at" ]; then
-    read -r fetched < "$cache_dir/fetched-at" || fetched=0
-    [[ "$fetched" =~ ^[0-9]{1,12}$ ]] || fetched=0
-    fetched=$((10#$fetched))
-fi
-if [ "$offline" = true ]; then
-    [ "$cached" = true ] || die "no cached profile for $username; fetch it online first"
-    warn 'offline: displaying cached profile (may be stale)'
-elif [ "$refresh" = true ] || [ "$cached" = false ] || [ "$((now - fetched))" -ge "$ttl" ] || [ "$fetched" -gt "$now" ]; then
-    request=(--silent --show-error --location --proto '=https' --proto-redir '=https'
-        --connect-timeout 5 --max-time 20 --max-filesize 2097152
-        --user-agent "pfetch/$VERSION" --header 'Accept: application/vnd.github+json')
-    # Header goes through stdin, keeping credentials out of curl's argument list.
-    auth_header=
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        [[ "$GITHUB_TOKEN" != *$'\n'* && "$GITHUB_TOKEN" != *$'\r'* ]] || die 'GITHUB_TOKEN contains a newline'
-        auth_header="Authorization: Bearer $GITHUB_TOKEN"
-        request+=(--header @-)
+
+setup_cache() {
+    ttl=${PFETCH_CACHE_TTL:-3600}
+    [[ "$ttl" =~ ^[0-9]{1,8}$ ]] || die 'PFETCH_CACHE_TTL must be an integer between 0 and 99999999'
+    ttl=$((10#$ttl))
+    cache_parent=${XDG_CACHE_HOME:-${HOME:?HOME or XDG_CACHE_HOME must be set}/.cache}
+    cache_dir=$cache_parent/pfetch/github/$username
+    mkdir -p "$cache_dir" || die 'cannot create cache directory'
+    profile=$cache_dir/profile.json
+    pinned_cache=$cache_dir/pinned.html
+}
+
+fetch_github_profile() {
+    local cached=false now fetched=0 status=000 staging= pinned_status=000
+    local auth_header= request=()
+    if [ -f "$profile" ] && valid_profile "$profile"; then cached=true; fi
+    now=$(date +%s)
+    if [ -f "$cache_dir/fetched-at" ]; then
+        read -r fetched < "$cache_dir/fetched-at" || fetched=0
+        [[ "$fetched" =~ ^[0-9]{1,12}$ ]] || fetched=0
+        fetched=$((10#$fetched))
     fi
-    # Avoid redirects for authenticated API requests; the endpoint is canonical.
-    request+=(--max-redirs 0)
-    if ! status=$(printf '%s\n' "$auth_header" | curl "${request[@]}" --output "$work_dir/profile.json" --write-out '%{http_code}' "https://api.github.com/users/$username"); then
-        die 'GitHub request failed; retry or use --offline if this profile is cached'
+    if [ "$offline" = true ]; then
+        [ "$cached" = true ] || die "no cached profile for $username; fetch it online first"
+        warn 'offline: displaying cached profile (may be stale)'
+        return 0
+    fi
+    if [ "$refresh" = true ] || [ "$cached" = false ] || [ "$((now - fetched))" -ge "$ttl" ] || [ "$fetched" -gt "$now" ]; then
+        request=(--silent --show-error --location --proto '=https' --proto-redir '=https'
+            --connect-timeout 5 --max-time 20 --max-filesize 2097152
+            --user-agent "pfetch/$VERSION" --header 'Accept: application/vnd.github+json')
+        # Header goes through stdin, keeping credentials out of curl's argument list.
+        if [ -n "${GITHUB_TOKEN:-}" ]; then
+            [[ "$GITHUB_TOKEN" != *$'\n'* && "$GITHUB_TOKEN" != *$'\r'* ]] || die 'GITHUB_TOKEN contains a newline'
+            auth_header="Authorization: Bearer $GITHUB_TOKEN"
+            request+=(--header @-)
+        fi
+        # Avoid redirects for authenticated API requests; the endpoint is canonical.
+        request+=(--max-redirs 0)
+        if ! status=$(printf '%s\n' "$auth_header" | curl "${request[@]}" --output "$work_dir/profile.json" --write-out '%{http_code}' "https://api.github.com/users/$username"); then
+            die 'GitHub request failed; retry or use --offline if this profile is cached'
+        fi
+        case "$status" in
+            200) valid_profile "$work_dir/profile.json" || die 'GitHub returned an invalid profile' ;;
+            404) die "GitHub profile not found: $username" ;;
+            401) die 'GitHub rejected GITHUB_TOKEN' ;;
+            403|429) die 'GitHub denied the request or its rate limit was reached; retry later, set GITHUB_TOKEN, or use --offline' ;;
+            *) die "GitHub returned HTTP $status" ;;
+        esac
+        # Atomic replacements keep concurrent invocations from reading partial files.
+        staging=$(mktemp "$cache_dir/.profile.XXXXXXXX")
+        cp "$work_dir/profile.json" "$staging"
+        mv -f "$staging" "$profile"
+        staging=$(mktemp "$cache_dir/.time.XXXXXXXX")
+        printf '%s\n' "$now" > "$staging"
+        mv -f "$staging" "$cache_dir/fetched-at"
+        # Pinned repositories are only exposed on the public profile page, not the
+        # REST API. This request is unauthenticated and never sends GITHUB_TOKEN.
+        if pinned_status=$(curl --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-redirs 3 --connect-timeout 5 --max-time 20 --max-filesize 2097152 --compressed \
+            --user-agent "Mozilla/5.0 (compatible; pfetch/$VERSION)" \
+            --output "$work_dir/pinned.html" --write-out '%{http_code}' "https://github.com/$username"); then
+            if [ "$pinned_status" = 200 ]; then
+                staging=$(mktemp "$cache_dir/.pinned.XXXXXXXX")
+                cp "$work_dir/pinned.html" "$staging"
+                mv -f "$staging" "$pinned_cache"
+            else
+                warn "could not fetch pinned repositories (GitHub returned HTTP $pinned_status); continuing without them"
+            fi
+        else
+            warn 'could not fetch pinned repositories; continuing without them'
+        fi
+    fi
+}
+
+build_github_doc() {
+    local pinned_file=$work_dir/no-pinned.html
+    if [ -s "$pinned_cache" ]; then pinned_file=$pinned_cache; fi
+    if [ "$offline" = false ] && [ -s "$work_dir/pinned.html" ]; then pinned_file=$work_dir/pinned.html; fi
+    python3 "$helper" github-doc "$profile" "$pinned_file" > "$work_dir/github.json"
+}
+
+try_fetch_linkedin() {
+    local url=$1 out=$2 page=$work_dir/linkedin-source.html status=000
+    if ! status=$(curl --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 3 \
+        --connect-timeout 5 --max-time 20 --max-filesize 5242880 --compressed \
+        --user-agent 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36' \
+        --header 'Accept: text/html,application/xhtml+xml' --header 'Accept-Language: en-US,en;q=0.9' \
+        --output "$page" --write-out '%{http_code}' "$url"); then
+        warn 'LinkedIn request failed; check the network connection and try again'
+        return 1
     fi
     case "$status" in
-        200) valid_profile "$work_dir/profile.json" || die 'GitHub returned an invalid profile' ;;
-        404) die "GitHub profile not found: $username" ;;
-        401) die 'GitHub rejected GITHUB_TOKEN' ;;
-        403|429) die 'GitHub denied the request or its rate limit was reached; retry later, set GITHUB_TOKEN, or use --offline' ;;
-        *) die "GitHub returned HTTP $status" ;;
+        200) ;;
+        404) warn "LinkedIn profile not found or not public: $url"; return 1 ;;
+        401|403|429|999) warn "LinkedIn denied automated access (HTTP $status); retry later or supply --linkedin-json"; return 1 ;;
+        *) warn "LinkedIn returned HTTP $status"; return 1 ;;
     esac
-    # Atomic replacements keep concurrent invocations from reading partial files.
-    staging=$(mktemp "$cache_dir/.profile.XXXXXXXX")
-    cp "$work_dir/profile.json" "$staging"
-    mv -f "$staging" "$profile"
-    staging=$(mktemp "$cache_dir/.time.XXXXXXXX")
-    printf '%s\n' "$now" > "$staging"
-    mv -f "$staging" "$cache_dir/fetched-at"
-fi
-if [ "$json" = true ]; then jq . "$profile"; exit 0; fi
+    if ! python3 "$helper" linkedin-html "$page" "$url" > "$out"; then
+        return 1
+    fi
+}
 
-# Never interpret remote text as a format string or allow it to inject terminal controls.
-jq -r '
-    def clean: tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; " ")
-        | gsub("[\u202a-\u202e\u2066-\u2069]"; "") | .[0:300];
-    def field($label; $value):
-        if $value == null or $value == "" then empty else $label + ($value | clean) end;
-    ((.name // .login) | clean) + " @" + (.login | clean),
-    "------------------------------",
-    field("Bio:       "; .bio),
-    field("Company:   "; .company),
-    field("Location:  "; .location),
-    field("Website:   "; .blog),
-    field("Repos:     "; .public_repos),
-    field("Followers: "; .followers),
-    field("Following: "; .following),
-    field("Joined:    "; (.created_at // "" | split("T")[0])),
-    "GitHub:    https://github.com/" + (.login | clean)
-' "$profile" > "$work_dir/text"
+try_fetch_website() {
+    local url=$1 out=$2 page=$work_dir/website-source.html status=000
+    if ! status=$(curl --silent --show-error --location --proto '=http,https' --proto-redir '=http,https' --max-redirs 5 \
+        --connect-timeout 5 --max-time 20 --max-filesize 2097152 --compressed \
+        --user-agent "Mozilla/5.0 (compatible; pfetch/$VERSION)" \
+        --header 'Accept: text/html,application/xhtml+xml' \
+        --output "$page" --write-out '%{http_code}' "$url"); then
+        warn "website request failed: $url"
+        return 1
+    fi
+    case "$status" in
+        200) ;;
+        404) warn "website not found (HTTP 404): $url"; return 1 ;;
+        *) warn "website returned HTTP $status: $url"; return 1 ;;
+    esac
+    if ! python3 "$helper" website-html "$page" "$url" > "$out"; then
+        return 1
+    fi
+}
+
+add_source() {
+    local key=$1 file=$2 tmp
+    tmp=$(mktemp "$work_dir/.doc.XXXXXXXX")
+    jq --arg key "$key" --slurpfile value "$file" '. + {($key): $value[0]}' "$work_dir/combined.json" > "$tmp"
+    mv -f "$tmp" "$work_dir/combined.json"
+}
+
+case "$command" in
+    github)
+        setup_cache
+        fetch_github_profile
+        build_github_doc
+        if [ "$json" = true ]; then jq . "$work_dir/github.json"; exit 0; fi
+        python3 "$helper" github-text "$work_dir/github.json" > "$work_dir/text"
+        ;;
+    linkedin)
+        if [ -n "$linkedin_json" ]; then
+            python3 "$helper" linkedin-json "$linkedin_json" > "$work_dir/linkedin.json"
+        else
+            li_url=$(python3 "$helper" linkedin-url "$target")
+            if ! try_fetch_linkedin "$li_url" "$work_dir/linkedin.json"; then exit 1; fi
+        fi
+        if [ "$json" = true ]; then jq . "$work_dir/linkedin.json"; exit 0; fi
+        printf '{}\n' > "$work_dir/combined.json"
+        add_source linkedin "$work_dir/linkedin.json"
+        python3 "$helper" render-terminal "$work_dir/combined.json"
+        exit 0
+        ;;
+    website)
+        web_url=$(python3 "$helper" website-url "$target")
+        if ! try_fetch_website "$web_url" "$work_dir/website.json"; then exit 1; fi
+        if [ "$json" = true ]; then jq . "$work_dir/website.json"; exit 0; fi
+        printf '{}\n' > "$work_dir/combined.json"
+        add_source website "$work_dir/website.json"
+        python3 "$helper" render-terminal "$work_dir/combined.json"
+        exit 0
+        ;;
+    show|export)
+        setup_cache
+        fetch_github_profile
+        build_github_doc
+        printf '{}\n' > "$work_dir/combined.json"
+        add_source github "$work_dir/github.json"
+        if [ -n "$linkedin_json" ]; then
+            python3 "$helper" linkedin-json "$linkedin_json" > "$work_dir/linkedin.json"
+            add_source linkedin "$work_dir/linkedin.json"
+        elif [ -n "$linkedin_url" ]; then
+            if [ "$offline" = true ]; then
+                warn 'offline: skipping LinkedIn lookup'
+            else
+                li_url=$(python3 "$helper" linkedin-url "$linkedin_url")
+                if try_fetch_linkedin "$li_url" "$work_dir/linkedin.json"; then
+                    add_source linkedin "$work_dir/linkedin.json"
+                else
+                    warn 'linkedin: continuing without LinkedIn data'
+                fi
+            fi
+        fi
+        if [ -n "$website_url" ]; then
+            if [ "$offline" = true ]; then
+                warn 'offline: skipping website lookup'
+            else
+                web_url=$(python3 "$helper" website-url "$website_url")
+                if try_fetch_website "$web_url" "$work_dir/website.json"; then
+                    add_source website "$work_dir/website.json"
+                else
+                    warn 'website: continuing without website data'
+                fi
+            fi
+        fi
+        if [ "$json" = true ]; then jq . "$work_dir/combined.json"; exit 0; fi
+        if [ "$command" = export ]; then
+            python3 "$helper" render-html "$work_dir/combined.json" "$html_out"
+            printf 'wrote %s\n' "$html_out"
+            exit 0
+        fi
+        python3 "$helper" render-terminal "$work_dir/combined.json"
+        exit 0
+        ;;
+esac
+
+# The code below renders the GitHub profile text beside an optional avatar.
 
 if [ ! -t 1 ] || [ "${TERM:-dumb}" = dumb ]; then image_mode=none; fi
 if [ "$image_mode" != none ] && ! command -v chafa >/dev/null 2>&1; then

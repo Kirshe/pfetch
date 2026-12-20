@@ -1,0 +1,17 @@
+{
+  "name": "Grace Hopper",
+  "headline": "Rear Admiral, US Navy",
+  "location": "Arlington, Virginia",
+  "about": "Computer scientist and compiler pioneer.",
+  "experiences": [
+    {"title": "Rear Admiral", "organization": "US Navy", "dates": "1943 - 1986"},
+    {"title": "Professor", "organization": "Vassar College", "dates": "1941 - 1943"}
+  ],
+  "education": [
+    {"school": "Yale University", "degree": "PhD Mathematics", "dates": "1930 - 1934"}
+  ],
+  "email": "grace@example.com",
+  "phone": "+1 555 0100",
+  "website": "https://gracehopper.example",
+  "links": ["https://github.com/gracehopper"]
+}
