@@ -1,10 +1,9 @@
 # pfetch
 
 A small Bash + Python CLI that shows a person's public profile in your terminal:
-GitHub (with avatar, pinned repositories, contact fields), a public LinkedIn
-profile, and their personal website. It can merge the sources into one profile
-and export it as a single self-contained static HTML file you can drop on a
-personal site.
+GitHub (with avatar, contact fields, and optional pinned repositories and recent
+commits), a public LinkedIn profile, a local résumé PDF, or a personal website.
+It can merge public profiles and export them as a single self-contained HTML file.
 
 ```text
        .::---::.                  The Octocat @octocat
@@ -26,7 +25,8 @@ Illustrative output; actual avatars and profile values come from GitHub.
 
 Requires Bash 3.2+, `curl`, `jq`, and `python3`. Install `chafa` (1.14+
 recommended) for avatars. `tput` is optional; without it, the layout assumes
-an 80×24 terminal.
+an 80×24 terminal. For résumé PDFs, install `pdftotext` (`poppler-utils` on
+Debian/Ubuntu, `poppler` on Homebrew).
 
 ```bash
 # Debian / Ubuntu
@@ -54,7 +54,8 @@ Unix environment.
 ```bash
 # GitHub (default for a username or GitHub URL)
 pfetch torvalds
-pfetch github octocat
+pfetch git octocat
+pfetch git octocat --expanded
 pfetch https://github.com/octocat
 pfetch octocat --image ascii
 pfetch octocat --image sixel
@@ -64,15 +65,17 @@ pfetch octocat --refresh
 pfetch octocat --offline
 
 # LinkedIn public profile
-pfetch linkedin https://www.linkedin.com/in/name
-pfetch linkedin --linkedin-json linkedin.json
+pfetch linkedin /in/name
+
+# Local résumé PDF
+pfetch resume ./resume.pdf
+pfetch resume ./resume.pdf --json
 
 # Personal website
 pfetch website https://example.com
 
 # Merged profile (GitHub required; LinkedIn/website optional)
-pfetch show octocat --linkedin https://www.linkedin.com/in/name --website https://example.com
-pfetch show octocat --linkedin-json linkedin.json --json
+pfetch show octocat --linkedin /in/name --website https://example.com
 
 # Self-contained static HTML export
 pfetch export octocat --linkedin https://www.linkedin.com/in/name --website https://example.com --html profile.html
@@ -80,15 +83,17 @@ pfetch export octocat --linkedin https://www.linkedin.com/in/name --website http
 
 ### GitHub
 
-`pfetch github <user>` prints name, login, bio, company, location, website,
-public email, Twitter handle, repository/follower/following counts, join date,
-and up to six **pinned repositories** (name, description, language, stars, URL).
-Combine `--json` to get the GitHub API object plus a `pinned_repos` array.
+`pfetch git <user>` prints name, login, bio, company, location, website,
+public email, Twitter handle, repository/follower/following counts, and join
+date. `pfetch github <user>` and `pfetch <user>` are equivalent. `--json`
+returns the GitHub API profile object.
 
-Pinned repositories are only exposed on the public profile page, not the REST
-API, so pfetch also fetches `https://github.com/<user>` (unauthenticated, no
-`GITHUB_TOKEN` is ever sent there) and caches the HTML with the profile. If that
-page cannot be fetched, pfetch warns and continues with the rest of the profile.
+`--expanded` adds up to six pinned repositories and five recent public
+commits by the user, with repository, message, author timestamp, and link.
+GitHub searches default branches only, and author timestamps are not push
+times. Expanded JSON adds `pinned_repos` and `recent_commits` arrays. If either
+lookup fails, pfetch warns and still shows the profile. The pinned-repo request
+goes to the public profile page without `GITHUB_TOKEN`.
 
 `--image auto` is the default. Chafa selects native graphics using its terminal
 environment detection (including Sixel, Kitty, or iTerm where recognized), with
@@ -102,25 +107,27 @@ option. JSON output never includes an image. Diagnostics go to stderr.
 
 ### LinkedIn
 
-`pfetch linkedin <url>` fetches a public profile page and displays name,
-headline, location, about, experiences (title, organization, dates,
-description), education, email, phone, website, and links. It parses both the
-page's JSON-LD `Person` data and the rendered profile sections.
+`pfetch linkedin <profile>` accepts `in/name`, `/in/name`, or a full LinkedIn
+profile URL. `--linkedin` accepts the same forms in `show` and `export`. The
+command displays name, headline, location, about, experience, education, and
+contact links using JSON-LD and rendered profile sections.
 
-Public LinkedIn pages are frequently protected: LinkedIn may answer with HTTP
-999/403/429, a login wall, or different markup. pfetch reports an explicit error
-and exits non-zero. In `show`/`export` a failed LinkedIn lookup only prints a
-warning and the other sources still render.
+Live requests use a Chrome user agent and request HTML in English. LinkedIn
+can still return HTTP 999/403/429, a login wall, or different markup. A blocked
+standalone lookup exits non-zero; in `show`/`export` it warns and the other
+sources still render.
 
 **ToS note:** LinkedIn's User Agreement §8.2 prohibits scripts, robots, or
 crawlers from scraping profiles, and its `robots.txt` disallows `/` for generic
-agents. See [docs/linkedin-tos.md](docs/linkedin-tos.md) for the checked text
-and the decision to keep live lookups. If you do not want to rely on scraping,
-use `--linkedin-json FILE` (accepted by `linkedin`, `show`, and `export`):
-pfetch never contacts linkedin.com and renders/merges your local JSON instead.
-Schema: `name`, `headline`, `location`, `about`, `experiences` (`title`,
-`organization`, `dates`, `description`), `education` (`school`, `degree`,
-`dates`), `email`, `phone`, `website`, `links`.
+agents. See [docs/linkedin-tos.md](docs/linkedin-tos.md) for details.
+
+### Résumé PDF
+
+`pfetch resume FILE.pdf` reads a local PDF and displays recognizable résumé
+fields in the same format as LinkedIn: name and contact information, summary,
+experience, education, and skills. Add `--json` for structured output.
+Extraction works best with selectable text and conventional section headings;
+scanned PDFs need OCR first. The PDF is never uploaded.
 
 ### Website
 
@@ -130,9 +137,10 @@ profile links, and same-site contact/about links resolved to absolute URLs.
 
 ### Merged profile and HTML export
 
-`pfetch show` fetches GitHub and merges any `--linkedin` (or `--linkedin-json`)
-and `--website` sources. `--offline` uses the cached GitHub profile and skips
-network lookups for LinkedIn/website. `--json` emits a combined document:
+`pfetch show` fetches GitHub (including pinned repositories) and merges any
+`--linkedin` and `--website` sources. `--offline` uses
+the cached GitHub profile and skips LinkedIn and website lookups. `--json`
+emits a combined document:
 `{ "github": {...}, "linkedin": {...}, "website": {...} }` with only the
 successful sources present.
 
@@ -144,9 +152,9 @@ website failures still produce an HTML file with the remaining sources.
 
 ## Cache and authentication
 
-GitHub profiles, pinned HTML, and avatars live under
-`${XDG_CACHE_HOME:-$HOME/.cache}/pfetch/github/<username>/`. Profiles (and
-pinned HTML) are fresh for one hour; override with `PFETCH_CACHE_TTL` (seconds).
+GitHub profiles, pinned repositories, recent commits, and avatars live under
+`${XDG_CACHE_HOME:-$HOME/.cache}/pfetch/github/<username>/`. Profile and
+expanded data are fresh for one hour; override with `PFETCH_CACHE_TTL` (seconds).
 `--refresh` bypasses freshness and redownloads an avatar when images are
 enabled. `--offline` makes no network requests and labels the cached GitHub
 result as potentially stale on stderr. Avatars are fetched lazily when image

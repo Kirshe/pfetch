@@ -2,7 +2,10 @@
 """Parsing and rendering helpers for pfetch. Uses the Python standard library."""
 import html
 import json
+import os
 import re
+import stat
+import subprocess
 import sys
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -152,21 +155,24 @@ def is_linkedin_url(url):
 def cmd_linkedin_url(args):
     if len(args) != 1:
         die('linkedin-url requires one argument')
+    expected = 'expected a LinkedIn public profile URL or /in/name path'
     raw = args[0].strip()
-    if not raw:
-        die('expected a LinkedIn public profile URL (https://www.linkedin.com/in/name)')
-    if '://' not in raw:
+    if not raw or any(char.isspace() for char in raw):
+        die(expected)
+    if raw.startswith(('in/', '/in/')):
+        raw = 'https://www.linkedin.com/' + raw.lstrip('/')
+    elif '://' not in raw:
         raw = 'https://' + raw
     try:
         parsed = urlparse(raw)
         host = (parsed.hostname or '').lower()
     except ValueError:
-        die('expected a LinkedIn public profile URL (https://www.linkedin.com/in/name)')
+        die(expected)
     if parsed.scheme not in ('http', 'https') or not re.fullmatch(r'([a-z]{2,3}\.)?linkedin\.com', host):
-        die('expected a LinkedIn public profile URL (https://www.linkedin.com/in/name)')
+        die(expected)
     path = parsed.path.rstrip('/')
     if not path.startswith('/in/'):
-        die('expected a LinkedIn public profile URL (https://www.linkedin.com/in/name)')
+        die(expected)
     slug = path[4:]
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_\-%]{0,199}', slug):
         die('invalid LinkedIn profile address')
@@ -306,21 +312,28 @@ def parse_pinned(raw):
 
 
 def cmd_github_doc(args):
-    if len(args) != 2:
-        die('github-doc requires profile.json and pinned-html-path')
-    profile = read_json(args[0], 'GitHub profile')
+    if len(args) != 3:
+        die('github-doc requires profile, pinned HTML, and recent commit paths')
+    profile_path, pinned_path, commits_path = args
+    profile = read_json(profile_path, 'GitHub profile')
     if not isinstance(profile, dict) or not isinstance(profile.get('login'), str):
         die('GitHub profile JSON must be an object with a login')
-    pinned = []
-    path = args[1]
-    try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as handle:
-            pinned = parse_pinned(handle.read())
-    except OSError:
-        pinned = []
-    doc = dict(profile)
-    doc['pinned_repos'] = pinned
-    emit_json(doc)
+    profile.pop('pinned_repos', None)
+    profile.pop('recent_commits', None)
+    if pinned_path:
+        try:
+            with open(pinned_path, 'r', encoding='utf-8', errors='replace') as handle:
+                profile['pinned_repos'] = parse_pinned(handle.read())
+        except OSError:
+            profile['pinned_repos'] = []
+    if commits_path:
+        try:
+            with open(commits_path, 'r', encoding='utf-8') as handle:
+                commits = json.load(handle)
+        except (OSError, ValueError):
+            commits = []
+        profile['recent_commits'] = commits if isinstance(commits, list) else []
+    emit_json(profile)
 
 
 # ---------------------------------------------------------------- LinkedIn
@@ -654,121 +667,6 @@ def normalize_education(entry):
     }
 
 
-def collect_contact(value, emails, phones, links):
-    if value is None:
-        return
-    if isinstance(value, list):
-        for item in value:
-            collect_contact(item, emails, phones, links)
-        return
-    if isinstance(value, dict):
-        for key in ('email', 'emails'):
-            collect_contact(value.get(key), emails, phones, links)
-        for key in ('phone', 'phones', 'telephone'):
-            collect_contact(value.get(key), emails, phones, links)
-        for key in ('website', 'url', 'links', 'socials'):
-            collect_contact(value.get(key), emails, phones, links)
-        kind = str(value.get('type') or value.get('label') or '').lower()
-        val = first_key(value, 'value', 'href', 'url')
-        if val is not None:
-            text = clean(val, 500, collapse=True)
-            if kind == 'email':
-                add_unique(emails, clean(text.replace('mailto:', '', 1), 254, collapse=True))
-            elif kind == 'phone':
-                add_unique(phones, clean(text.replace('tel:', '', 1), 60, collapse=True))
-            elif kind in ('website', 'link', 'url', 'social', 'profile'):
-                add_unique(links, text)
-            else:
-                collect_contact(val, emails, phones, links)
-        return
-    text = clean(value, 500, collapse=True)
-    if not text:
-        return
-    low = text.lower()
-    if low.startswith('mailto:'):
-        add_unique(emails, clean(text[7:].split('?')[0], 254, collapse=True))
-    elif low.startswith('tel:'):
-        add_unique(phones, clean(text[4:], 60, collapse=True))
-    elif '@' in text and ' ' not in text:
-        add_unique(emails, text[:254])
-    elif low.startswith(('http://', 'https://')):
-        add_unique(links, text)
-    elif re.fullmatch(r'[+0-9() ./-]{5,}', text):
-        add_unique(phones, text[:60])
-
-
-def normalize_linkedin_doc(data):
-    if isinstance(data, dict) and isinstance(data.get('linkedin'), dict):
-        if not any(key in data for key in ('name', 'headline', 'experiences', 'education')):
-            data = data['linkedin']
-    if not isinstance(data, dict):
-        die('LinkedIn JSON must be an object')
-    name = text_value(data.get('name'))
-    headline = text_value(first_key(data, 'headline', 'title'))
-    location = text_value(data.get('location'))
-    about = text_value(first_key(data, 'about', 'summary', 'description'), 4000)
-    raw_experiences = first_key(data, 'experiences', 'experience') or []
-    if isinstance(raw_experiences, dict):
-        raw_experiences = [raw_experiences]
-    if not isinstance(raw_experiences, list):
-        raw_experiences = []
-    experiences = [normalize_experience(item) for item in raw_experiences]
-    experiences = [item for item in experiences
-                   if any(item.get(key) for key in ('title', 'organization', 'dates', 'description'))]
-    raw_education = data.get('education') or []
-    if isinstance(raw_education, dict):
-        raw_education = [raw_education]
-    if not isinstance(raw_education, list):
-        raw_education = []
-    education = [normalize_education(item) for item in raw_education]
-    education = [item for item in education
-                 if any(item.get(key) for key in ('school', 'degree', 'dates'))]
-    emails = []
-    phones = []
-    links = []
-    for key in ('email', 'emails', 'contact'):
-        collect_contact(data.get(key), emails, phones, links)
-    for key in ('phone', 'phones', 'telephone'):
-        collect_contact(data.get(key), emails, phones, links)
-    for key in ('links', 'socials', 'sameAs', 'same_as', 'profiles'):
-        collect_contact(data.get(key), emails, phones, links)
-    website = data.get('website')
-    if isinstance(website, str) and website.strip():
-        website = clean(website, 500, collapse=True)
-        if ' ' not in website:
-            if '://' not in website and not website.startswith('mailto:'):
-                website = 'https://' + website
-        else:
-            website = None
-    else:
-        website = None
-    if not website:
-        for link in links:
-            host = (urlparse(link).hostname or '').lower()
-            if link.startswith(('http://', 'https://')) and not is_social_host(host):
-                website = link
-                break
-    if website:
-        links = [link for link in links if link != website]
-    url = text_value(first_key(data, 'url', 'profile_url'), 500)
-    if not any((name, headline, location, about, experiences, education,
-                emails, phones, website, links)):
-        die('no LinkedIn profile data found in the JSON file')
-    return {
-        'url': url,
-        'name': name,
-        'headline': headline,
-        'location': location,
-        'about': about,
-        'experiences': experiences,
-        'education': education,
-        'email': emails[0] if emails else None,
-        'phone': phones[0] if phones else None,
-        'website': website,
-        'links': links,
-    }
-
-
 def parse_linkedin_html(raw, profile_url=''):
     parser = LinkedInParser()
     parser.feed(raw)
@@ -841,11 +739,230 @@ def cmd_linkedin_html(args):
     emit_json(parse_linkedin_html(raw, url))
 
 
-def cmd_linkedin_json(args):
-    if len(args) != 1:
-        die('linkedin-json requires a JSON file')
-    data = read_json(args[0], 'LinkedIn JSON')
-    emit_json(normalize_linkedin_doc(data))
+# ---------------------------------------------------------------- Résumé
+
+_RESUME_HEADINGS = {
+    heading: section for section, headings in (
+        ('contact', ('contact', 'contact information', 'contact details')),
+        ('about', ('about', 'about me', 'summary', 'professional summary',
+                   'career summary', 'profile', 'professional profile', 'objective')),
+        ('experiences', ('experience', 'work experience', 'professional experience',
+                         'relevant experience', 'employment', 'employment history', 'work history')),
+        ('education', ('education', 'academic background', 'academic qualifications')),
+        ('skills', ('skills', 'technical skills', 'core skills', 'core competencies',
+                    'key skills', 'technical proficiencies', 'technologies')),
+        ('other', ('projects', 'certifications', 'awards', 'publications',
+                   'volunteering', 'languages', 'interests', 'references')),
+    ) for heading in headings
+}
+_RESUME_CONTACT = re.compile(
+    r'https?://[^\s|•<>]+|(?<![@\w.])(?:www\.|(?:linkedin|github)\.com/)[^\s|•<>]+'
+    r'|[\w.%+-]+@(?:[\w-]+\.)+[a-z]{2,}'
+    r'|(?<!\w)\+?\(?\d[\d(). -]{5,}\d(?!\w)', re.I)
+_RESUME_BULLET = re.compile(r'^(?:[•●▪◦‣*–—-]|\d+[.)])\s+')
+_RESUME_SEPARATOR = re.compile(r'\s+(?:[|–—@]|at)\s+|\s{2,}', re.I)
+_RESUME_MONTH = (r'Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?'
+                 r'|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?')
+_RESUME_DATE = rf'(?:(?:(?:{_RESUME_MONTH})\.?\s+|\d{{1,2}}/)?(?:19|20)\d{{2}})'
+_RESUME_DATES = re.compile(
+    rf'(?<!\w){_RESUME_DATE}(?:\s*(?:[-–—]|\bto\b)\s*'
+    rf'(?:{_RESUME_DATE}|present|current|now))?$', re.I)
+_RESUME_SCHOOL = re.compile(r'\b(?:university|college|school|institute|academy)\b', re.I)
+_RESUME_DEGREE = re.compile(
+    r'^(?:bachelor|master|doctor|associate|diploma|ph\.?d|[bm]\.?(?:sc|s|a|eng))\b', re.I)
+
+
+def resume_dates(line):
+    candidate = line[:-1] if line.endswith(')') else line
+    match = _RESUME_DATES.search(candidate)
+    if not match:
+        return line, None
+    prefix = candidate[:match.start()]
+    dates = match.group()
+    if candidate != line and not prefix.endswith('('):
+        return line, None
+    if prefix and not (prefix.endswith(('  ', ' | ', ', ', ' - ', ' – ', ' — ', '('))
+                       or re.search(r'[-–—]|\bto\b', dates, re.I)):
+        return line, None
+    return prefix.rstrip(' |,(-–—'), dates
+
+
+def resume_entries(lines, education=False):
+    groups = []
+    group = []
+    dated = gap = False
+    for line in lines:
+        if not line:
+            gap = True
+            continue
+        bullet = _RESUME_BULLET.match(line)
+        header, dates = resume_dates(line) if not bullet else (line, None)
+        continuation = bullet or (dates and not header and not dated)
+        if group and ((gap and not continuation) or (dates and header and dated)):
+            groups.append(group)
+            group = []
+            dated = False
+        group.append(line)
+        dated = dated or bool(dates)
+        gap = False
+    if group:
+        groups.append(group)
+
+    entries = []
+    for group in groups:
+        headings = []
+        details = []
+        dates = None
+        after_dates = False
+        for line in group:
+            if _RESUME_BULLET.match(line):
+                details.append(_RESUME_BULLET.sub('', line))
+                continue
+            header, line_dates = resume_dates(line)
+            if line_dates and not dates:
+                dates = line_dates
+                line = header
+                after_dates = bool(headings and not line)
+            if not line:
+                continue
+            if details or len(headings) >= 2 or (after_dates and not education):
+                details.append(line)
+            elif not headings:
+                headings.extend(_RESUME_SEPARATOR.split(line, maxsplit=1))
+            else:
+                headings.append(line)
+
+        first, second = (headings + [None, None])[:2]
+        if education:
+            if second and (_RESUME_DEGREE.search(first) or
+                           (_RESUME_SCHOOL.search(second) and not _RESUME_SCHOOL.search(first))):
+                first, second = second, first
+            entry = normalize_education({'school': first, 'degree': second, 'dates': dates})
+        else:
+            entry = normalize_experience({'title': first, 'organization': second, 'dates': dates,
+                                          'description': ' '.join(details)})
+        if any(entry.values()):
+            entries.append(entry)
+    return entries
+
+
+def parse_resume(text):
+    sections = {'header': []}
+    section = 'header'
+    for raw in text.splitlines():
+        line = clean(raw.expandtabs(), 4000).strip()
+        heading, _, content = line.partition(':')
+        next_section = _RESUME_HEADINGS.get(heading.strip().lower())
+        if next_section:
+            section = next_section
+            line = content.strip()
+        if section != 'other':
+            sections.setdefault(section, []).append(line)
+
+    email = phone = location = None
+    links = {}
+
+    def consume_contact(match):
+        nonlocal email, phone
+        original = match.group()
+        contact = original.rstrip('.,;)]>')
+        if contact.lower().startswith(('www.', 'linkedin.com/', 'github.com/')):
+            contact = 'https://' + contact
+        if contact.lower().startswith(('http://', 'https://')):
+            contact = contact[:500]
+            try:
+                host = urlparse(contact).hostname
+            except ValueError:
+                return original
+            if not host:
+                return original
+            links[contact] = host
+        elif '@' in contact:
+            email = email or contact[:254]
+        elif (7 <= sum(char.isdigit() for char in contact) <= 15
+              and not _RESUME_DATES.fullmatch(contact)):
+            phone = phone or clean(contact, 60, collapse=True)
+        else:
+            return original
+        return ''
+
+    header = []
+    for key in ('header', 'contact'):
+        for original in sections.get(key, []):
+            line = _RESUME_CONTACT.sub(consume_contact, original)
+            if line != original:
+                line = re.sub(r'\b(?:e-?mail|phone|tel|mobile|website|linkedin|github):\s*',
+                              '', line, flags=re.I)
+            line = line.strip(' |•;,')
+            if line.lower().startswith('location:'):
+                location = text_value(line.partition(':')[2])
+            elif key == 'header' and line.lower() not in ('', 'resume', 'résumé', 'curriculum vitae', 'cv'):
+                header.append(line)
+
+    website = next((link for link, host in links.items() if not is_social_host(host)), None)
+    if website:
+        del links[website]
+    skills = []
+    for line in sections.get('skills', []):
+        for skill in re.split(r'[,;|•]|\s{2,}', _RESUME_BULLET.sub('', line)):
+            add_unique(skills, text_value(skill))
+    profile = {
+        'url': None,
+        'name': text_value(header[0]) if header else None,
+        'headline': text_value(header[1]) if len(header) > 1 else None,
+        'location': location,
+        'about': text_value(' '.join(header[2:] + sections.get('about', [])), 4000),
+        'experiences': resume_entries(sections.get('experiences', [])),
+        'education': resume_entries(sections.get('education', []), education=True),
+        'email': email,
+        'phone': phone,
+        'website': website,
+        'links': list(links),
+        'skills': skills,
+    }
+    if not any(profile.values()):
+        die('could not identify profile data in the résumé PDF')
+    return profile
+
+
+def cmd_resume_pdf(args):
+    if len(args) != 2 or args[1] not in ('json', 'text'):
+        die('resume-pdf requires a local PDF file and json or text output mode')
+    path, mode = args
+    try:
+        # Poppler reads the descriptor directly, so seek must not use a read buffer.
+        with open(path, 'rb', buffering=0,
+                  opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as pdf:
+            if not stat.S_ISREG(os.fstat(pdf.fileno()).st_mode):
+                die(f'résumé PDF must be a regular file: {path!r}')
+            if b'%PDF-' not in pdf.read(1024):
+                die(f'not a valid PDF: {path!r}')
+            pdf.seek(0)
+            try:
+                result = subprocess.run(
+                    ['pdftotext', '-layout', '-nopgbrk', '-enc', 'UTF-8', '-', '-'],
+                    stdin=pdf, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    encoding='utf-8', errors='replace', timeout=5)
+            except FileNotFoundError:
+                die('missing dependency: pdftotext (Poppler is required for résumé PDFs)')
+            except subprocess.TimeoutExpired:
+                die('timed out extracting text from résumé PDF')
+            except OSError as exc:
+                die(f'cannot run pdftotext: {exc.strerror}')
+    except OSError as exc:
+        die(f'cannot read résumé PDF {path!r}: {exc.strerror}')
+
+    if result.returncode:
+        die(f'could not extract text from résumé PDF {path!r} (invalid, damaged, or password-protected)')
+    if not any(char.isalnum() for char in result.stdout):
+        die('résumé PDF contains no extractable text; scanned or image-only PDFs require OCR')
+    profile = parse_resume(result.stdout)
+    if mode == 'json':
+        emit_json(profile)
+    else:
+        lines = linkedin_lines(profile, default_name='Résumé')
+        lines.extend(labelled_lines([('Skills:', ', '.join(profile['skills']))]))
+        sys.stdout.write('\n'.join(lines) + '\n')
 
 
 # ---------------------------------------------------------------- Website
@@ -1043,11 +1160,25 @@ def github_lines(profile):
             url = clean(repo.get('url'), 500)
             if url:
                 lines.append('    ' + url)
+    commits = profile.get('recent_commits') or []
+    if commits:
+        lines.extend(['', 'Recent commits:'])
+        for commit in commits:
+            if not isinstance(commit, dict):
+                continue
+            date = clean(commit.get('author_date'), 100)
+            repository = clean(commit.get('repository'), 200)
+            sha = clean(commit.get('sha'), 7)
+            message = clean(commit.get('message'), 300)
+            lines.append(f'  {date}  {repository} {sha}  {message}')
+            url = clean(commit.get('url'), 500)
+            if url:
+                lines.append('    ' + url)
     return lines
 
 
-def linkedin_lines(profile):
-    name = clean(profile.get('name'), 300) or 'LinkedIn profile'
+def linkedin_lines(profile, *, default_name='LinkedIn profile'):
+    name = clean(profile.get('name'), 300) or default_name
     lines = [name]
     lines.extend(labelled_lines([
         ('Headline:', clean(profile.get('headline'), 300)),
@@ -1423,7 +1554,7 @@ COMMANDS = {
     'github-doc': cmd_github_doc,
     'github-text': cmd_github_text,
     'linkedin-html': cmd_linkedin_html,
-    'linkedin-json': cmd_linkedin_json,
+    'resume-pdf': cmd_resume_pdf,
     'website-html': cmd_website_html,
     'render-terminal': cmd_render_terminal,
     'render-html': cmd_render_html,

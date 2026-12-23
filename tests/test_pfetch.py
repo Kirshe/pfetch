@@ -23,6 +23,22 @@ PROFILE = {
     "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4",
 }
 
+COMMIT_SHA = 'a123b456c789def0123456789abcdef012345678'
+PUBLIC_COMMIT = {
+    'repository': {'full_name': 'someone/pfetch', 'private': False},
+    'commit': {'message': 'Improve cache freshness\r\n\r\nExplain cache changes',
+               'author': {'date': '2025-02-15T13:27:18+01:00'},
+               'committer': {'date': '2025-02-16T12:27:18Z'}},
+    'sha': COMMIT_SHA,
+    'html_url': f'https://github.com/someone/pfetch/commit/{COMMIT_SHA}',
+}
+COMMIT_SEARCH = json.dumps({'items': [
+    PUBLIC_COMMIT,
+    dict(PUBLIC_COMMIT, repository={'full_name': 'someone/private', 'private': True}),
+    dict(PUBLIC_COMMIT, repository={'full_name': 'someone/internal', 'private': False,
+                                    'visibility': 'internal'}),
+]})
+
 CURL = r'''#!/usr/bin/env python3
 import json, os, pathlib, struct, sys, zlib
 args = sys.argv[1:]
@@ -33,7 +49,10 @@ with open(os.environ['TEST_LOG'], 'a') as f:
 if os.environ.get('TEST_CURL_FAIL'):
     sys.exit(7)
 output = pathlib.Path(args[args.index('--output') + 1])
-if 'api.github.com' in url:
+if url.startswith('https://api.github.com/search/commits?'):
+    output.write_text(os.environ.get('TEST_COMMITS_BODY', '{"items": []}'))
+    print(os.environ.get('TEST_COMMITS_STATUS', '200'), end='')
+elif url.startswith('https://api.github.com/users/'):
     output.write_text(os.environ.get('TEST_BODY', '{}'))
     print(os.environ.get('TEST_STATUS', '200'), end='')
 elif url.startswith('https://github.com/'):
@@ -85,6 +104,7 @@ class PfetchTests(unittest.TestCase):
                         TEST_BODY=json.dumps(PROFILE), TEST_LOG=str(self.base / 'http.log'),
                         TEST_CHAFA_LOG=str(self.base / 'chafa.log'))
         for key in ('GITHUB_TOKEN', 'PFETCH_CACHE_TTL', 'TEST_STATUS', 'TEST_CURL_FAIL',
+                    'TEST_COMMITS_BODY', 'TEST_COMMITS_STATUS',
                     'TEST_CHAFA_FAIL', 'NO_COLOR', 'TMUX', 'STY', 'TERM_PROGRAM',
                     'KITTY_WINDOW_ID', 'ITERM_SESSION_ID', 'TEST_PINNED_HTML',
                     'TEST_PINNED_STATUS', 'TEST_PINNED_FAIL', 'TEST_LINKEDIN_BODY',
@@ -152,14 +172,12 @@ class PfetchTests(unittest.TestCase):
     def test_profile_url_json_cache_and_refresh(self):
         first = self.run_cli('https://github.com/Octocat/', '--json')
         self.assert_success(first)
-        data = json.loads(first.stdout)
-        self.assertEqual({key: data[key] for key in PROFILE}, PROFILE)
-        self.assertEqual(data['pinned_repos'], [])
-        self.assert_success(self.run_cli('octocat', '--json'))
-        self.assertEqual(len(self.requests()), 2)
+        self.assertEqual(json.loads(first.stdout), PROFILE)
+        self.assert_success(self.run_cli('git', 'octocat', '--json'))
+        profile_url = 'https://api.github.com/users/octocat'
+        self.assertEqual([request['url'] for request in self.requests()], [profile_url])
         self.assert_success(self.run_cli('octocat', '--refresh', '--json'))
-        self.assertEqual(len(self.requests()), 4)
-        self.assertEqual(self.requests()[0]['url'], 'https://api.github.com/users/octocat')
+        self.assertEqual([request['url'] for request in self.requests()], [profile_url, profile_url])
 
     def test_offline_uses_cache_without_network(self):
         missing = self.run_cli('octocat', '--offline')
@@ -170,12 +188,12 @@ class PfetchTests(unittest.TestCase):
         self.assert_success(result)
         self.assertIn('may be stale', result.stderr)
         self.assertIn('The Octocat @octocat', result.stdout)
-        self.assertEqual(len(self.requests()), 2)
+        self.assertEqual(len(self.requests()), 1)
 
     def test_expired_cache_fetches_again(self):
         self.assert_success(self.run_cli('octocat'))
         self.assert_success(self.run_cli('octocat', PFETCH_CACHE_TTL='0'))
-        self.assertEqual(len(self.requests()), 4)
+        self.assertEqual(len(self.requests()), 2)
 
     def test_http_errors_and_malformed_response(self):
         for status, message in [('404', 'not found'), ('401', 'rejected'),
@@ -211,10 +229,13 @@ class PfetchTests(unittest.TestCase):
                      ['octocat', 'another'], ['octocat', '--image'],
                      ['octocat', '--image', 'bad'], ['octocat', '--wat'],
                      ['octocat', '--offline', '--refresh'], ['linkedin', 'someone'],
+                     ['git'], ['resume'], ['resume', 'cv.pdf', '--expanded'],
+                     ['linkedin', '/in/janedoe', '--expanded'],
+                     ['linkedin', '/in/'], ['linkedin', '/in/one/two'],
+                     ['linkedin', 'https://linkedin.com.example.org/in/janedoe'],
                      ['show'], ['export', 'octocat'], ['octocat', '--html', 'out.html'],
                      ['export', 'octocat', '--html', 'out.html', '--json'],
-                     ['show', 'octocat', '--linkedin', 'https://www.linkedin.com/in/x',
-                      '--linkedin-json', 'li.json'],
+                     ['linkedin'], ['linkedin', '/in/janedoe', '--offline'],
                      ['octocat', '--website', 'https://example.com'],
                      ['linkedin', 'https://www.linkedin.com/company/acme'],
                      ['website', 'ftp://example.com']]:
@@ -226,7 +247,7 @@ class PfetchTests(unittest.TestCase):
         result = self.run_cli('octocat', '--image', 'sixel')
         self.assert_success(result)
         self.assertNotIn('\x1b', result.stdout)
-        self.assertEqual(len(self.requests()), 2)
+        self.assertEqual(len(self.requests()), 1)
         self.assertFalse(Path(self.env['TEST_CHAFA_LOG']).exists())
 
     def test_tty_ascii_side_by_side_and_avatar_cache(self):
@@ -235,11 +256,11 @@ class PfetchTests(unittest.TestCase):
         self.assertIn('.--.', result.stdout.splitlines()[0])
         self.assertIn('The Octocat', result.stdout.splitlines()[0])
         self.assertNotIn('\x1b', result.stdout)
-        self.assertEqual(len(self.requests()), 3)
+        self.assertEqual(len(self.requests()), 2)
         again = self.run_cli('octocat', '--image', 'ascii', '--offline', tty=True)
         self.assert_success(again)
         self.assertIn('.--.', again.stdout)
-        self.assertEqual(len(self.requests()), 3)
+        self.assertEqual(len(self.requests()), 2)
 
     def test_sixel_native_stream_and_narrow_layout(self):
         wide = self.run_cli('octocat', '--image', 'sixel', tty=True)
@@ -262,13 +283,15 @@ class PfetchTests(unittest.TestCase):
 
     def test_token_not_in_arguments_or_avatar_headers_or_cache(self):
         token = 'test-secret-token'
-        result = self.run_cli('octocat', '--image', 'ascii', tty=True, GITHUB_TOKEN=token)
+        result = self.run_cli('octocat', '--expanded', '--image', 'ascii', tty=True,
+                              GITHUB_TOKEN=token)
         self.assert_success(result)
         requests = self.requests()
-        self.assertEqual(len(requests), 3)
+        self.assertEqual(len(requests), 4)
         self.assertTrue(requests[0]['authenticated'])
         self.assertFalse(requests[1]['authenticated'])
-        self.assertFalse(requests[2]['authenticated'])
+        self.assertTrue(requests[2]['authenticated'])
+        self.assertFalse(requests[3]['authenticated'])
         self.assertEqual(requests[1]['url'], 'https://github.com/octocat')
         self.assertNotIn(token, json.dumps(requests))
         for path in (self.base / 'cache').rglob('*'):
@@ -309,48 +332,119 @@ class PfetchTests(unittest.TestCase):
         self.assertIn('\x1b_G', result.stdout)
         self.assertIn('The Octocat', result.stdout)
 
-    def test_github_terminal_includes_contact_and_pinned_repos(self):
+    def test_github_expanded_after_basic_fetch_uses_fresh_profile_cache(self):
         body = dict(PROFILE, email='octocat@example.com', twitter_username='octocat')
-        pinned_html = self.fixture('github_pinned.html')
-        result = self.run_cli('octocat', TEST_BODY=json.dumps(body), TEST_PINNED_HTML=pinned_html)
+        basic = self.run_cli('git', 'octocat', TEST_BODY=json.dumps(body))
+        self.assert_success(basic)
+        self.assertIn('Email:     octocat@example.com', basic.stdout)
+        self.assertIn('Twitter:   @octocat', basic.stdout)
+        self.assertNotIn('Pinned repos:', basic.stdout)
+        self.assertNotIn('Recent commits:', basic.stdout)
+        self.assertEqual(len(self.requests()), 1)
+
+        result = self.run_cli('git', 'octocat', '--expanded',
+                              TEST_PINNED_HTML=self.fixture('github_pinned.html'),
+                              TEST_COMMITS_BODY=COMMIT_SEARCH)
         self.assert_success(result)
         output = result.stdout
-        self.assertIn('Email:     octocat@example.com', output)
-        self.assertIn('Twitter:   @octocat', output)
         self.assertIn('Pinned repos:', output)
         self.assertIn('  pfetch-demo (Bash, 42 stars)', output)
         self.assertIn('    Profile fetcher demo', output)
         self.assertIn('    https://github.com/octocat/pfetch-demo', output)
         self.assertIn('  second-pin (Python, 1200 stars)', output)
+        self.assertIn('Recent commits:', output)
+        self.assertIn(f'2025-02-15T13:27:18+01:00  someone/pfetch {COMMIT_SHA[:7]}'
+                      '  Improve cache freshness', output)
+        self.assertIn(PUBLIC_COMMIT['html_url'], output)
+        self.assertNotIn('Explain cache changes', output)
+        profile_url, pins_url, commits_url = [request['url'] for request in self.requests()]
+        self.assertEqual(profile_url, 'https://api.github.com/users/octocat')
+        self.assertEqual(pins_url, 'https://github.com/octocat')
+        self.assertRegex(commits_url,
+                         r'^https://api\.github\.com/search/commits\?q=author%3Aoctocat\+is%3Apublic'
+                         r'\+author-date%3A%3C%3D\d{4}-\d{2}-\d{2}T\d{2}%3A\d{2}%3A\d{2}Z'
+                         r'&sort=author-date&order=desc&per_page=5$')
 
-        result = self.run_cli('octocat', '--json', TEST_BODY=json.dumps(body),
-                              TEST_PINNED_HTML=pinned_html)
+        for flags in ((), ('--offline',)):
+            result = self.run_cli('github', 'octocat', '--expanded', '--json', *flags,
+                                  TEST_CURL_FAIL='1')
+            self.assert_success(result)
+            data = json.loads(result.stdout)
+            self.assertEqual(data['email'], 'octocat@example.com')
+            self.assertEqual(data['twitter_username'], 'octocat')
+            self.assertEqual(data['pinned_repos'], [
+                {'name': 'pfetch-demo', 'description': 'Profile fetcher demo',
+                 'language': 'Bash', 'stars': 42,
+                 'url': 'https://github.com/octocat/pfetch-demo'},
+                {'name': 'second-pin', 'description': 'Second pinned repository',
+                 'language': 'Python', 'stars': 1200,
+                 'url': 'https://github.com/octocat/second-pin'},
+            ])
+            self.assertEqual(data['recent_commits'], [{
+                'repository': 'someone/pfetch', 'message': 'Improve cache freshness',
+                'sha': COMMIT_SHA, 'author_date': '2025-02-15T13:27:18+01:00',
+                'url': PUBLIC_COMMIT['html_url'],
+            }])
+
+        result = self.run_cli('github', 'octocat', '--json')
         self.assert_success(result)
-        data = json.loads(result.stdout)
-        self.assertEqual(data['email'], 'octocat@example.com')
-        self.assertEqual(data['twitter_username'], 'octocat')
-        self.assertEqual(data['pinned_repos'], [
-            {'name': 'pfetch-demo', 'description': 'Profile fetcher demo',
-             'language': 'Bash', 'stars': 42,
-             'url': 'https://github.com/octocat/pfetch-demo'},
-            {'name': 'second-pin', 'description': 'Second pinned repository',
-             'language': 'Python', 'stars': 1200,
-             'url': 'https://github.com/octocat/second-pin'},
-        ])
+        self.assertEqual(json.loads(result.stdout), body)
+        result = self.run_cli('show', 'octocat', '--json')
+        self.assert_success(result)
+        github = json.loads(result.stdout)['github']
+        self.assertEqual(github['pinned_repos'][0]['name'], 'pfetch-demo')
+        self.assertNotIn('recent_commits', github)
+        self.assertEqual(len(self.requests()), 3)
 
     def test_pinned_fetch_failure_is_nonfatal(self):
         for changes in ({'TEST_PINNED_STATUS': '500'}, {'TEST_PINNED_FAIL': '1'}):
             with self.subTest(changes=changes):
                 cache = self.base / f"cache-{'-'.join(changes.values())}"
-                env_changes = dict(changes, XDG_CACHE_HOME=str(cache))
-                result = self.run_cli('octocat', **env_changes)
+                result = self.run_cli('git', 'octocat', '--expanded', '--json',
+                                      XDG_CACHE_HOME=str(cache), TEST_COMMITS_BODY=COMMIT_SEARCH,
+                                      **changes)
                 self.assert_success(result)
                 self.assertIn('pinned', result.stderr)
-                self.assertIn('The Octocat', result.stdout)
-                self.assertNotIn('Pinned repos:', result.stdout)
-                result = self.run_cli('octocat', '--json', **env_changes)
-                self.assert_success(result)
-                self.assertEqual(json.loads(result.stdout)['pinned_repos'], [])
+                data = json.loads(result.stdout)
+                self.assertEqual(data['login'], 'octocat')
+                self.assertEqual(data['pinned_repos'], [])
+                self.assertEqual(data['recent_commits'][0]['sha'], COMMIT_SHA)
+
+    def test_github_expanded_commit_failures_retry_without_refetching_pins(self):
+        self.assert_success(self.run_cli('git', 'octocat'))
+        offline = self.run_cli('git', 'octocat', '--expanded', '--offline', '--json')
+        self.assert_success(offline)
+        self.assertEqual(json.loads(offline.stdout),
+                         dict(PROFILE, pinned_repos=[], recent_commits=[]))
+        self.assertEqual(len(self.requests()), 1)
+
+        result = self.run_cli('git', 'octocat', '--expanded', '--json',
+                              TEST_PINNED_HTML=self.fixture('github_pinned.html'),
+                              TEST_COMMITS_STATUS='403', TEST_COMMITS_BODY=COMMIT_SEARCH)
+        self.assert_success(result)
+        self.assertIn('HTTP 403', result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data['pinned_repos'][0]['name'], 'pfetch-demo')
+        self.assertEqual(data['recent_commits'], [])
+        self.assertEqual(len(self.requests()), 3)
+
+        result = self.run_cli('git', 'octocat', '--expanded', '--json',
+                              TEST_COMMITS_BODY=COMMIT_SEARCH)
+        self.assert_success(result)
+        self.assertEqual(json.loads(result.stdout)['recent_commits'][0]['sha'], COMMIT_SHA)
+        self.assertTrue(self.requests()[3]['url'].startswith('https://api.github.com/search/commits?'))
+        self.assertEqual(len(self.requests()), 4)
+
+        result = self.run_cli('git', 'octocat', '--expanded', '--refresh', '--json',
+                              TEST_PINNED_STATUS='500', TEST_COMMITS_BODY='{"message": "error"}')
+        self.assert_success(result)
+        self.assertIn('pinned repositories', result.stderr)
+        self.assertIn('invalid recent commit search result', result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data['pinned_repos'][0]['name'], 'pfetch-demo')
+        self.assertEqual(data['recent_commits'][0]['sha'], COMMIT_SHA)
+        urls = [request['url'] for request in self.requests()]
+        self.assertEqual(urls[4:], urls[:3])
 
     def test_linkedin_profile_terminal_and_json(self):
         body = self.fixture('linkedin.html')
@@ -378,9 +472,10 @@ class PfetchTests(unittest.TestCase):
         self.assertEqual(requests[0]['url'], 'https://www.linkedin.com/in/janedoe')
         self.assertFalse(requests[0]['authenticated'])
 
-        result = self.run_cli('linkedin', 'linkedin.com/in/janedoe', '--json',
+        result = self.run_cli('linkedin', '/in/janedoe/?trk=example', '--json',
                               TEST_LINKEDIN_BODY=body)
         self.assert_success(result)
+        self.assertEqual(self.requests()[-1]['url'], 'https://www.linkedin.com/in/janedoe')
         data = json.loads(result.stdout)
         self.assertEqual(data['name'], 'Jane Doe')
         self.assertEqual(data['headline'], 'Staff Engineer at Acme Corp')
@@ -467,7 +562,7 @@ class PfetchTests(unittest.TestCase):
             TEST_WEBSITE_BODY=self.fixture('website.html'),
         )
         result = self.run_cli('show', 'octocat',
-                              '--linkedin', 'https://www.linkedin.com/in/janedoe',
+                              '--linkedin', 'in/janedoe',
                               '--website', 'https://example.dev', **env)
         self.assert_success(result)
         output = result.stdout
@@ -489,23 +584,7 @@ class PfetchTests(unittest.TestCase):
         self.assertEqual(document['linkedin']['name'], 'Jane Doe')
         self.assertEqual(document['website']['title'], 'Example Dev')
 
-    def test_show_linkedin_json_fallback_and_offline(self):
-        linkedin_json = str(FIXTURES / 'linkedin.json')
-        result = self.run_cli('show', 'octocat', '--linkedin-json', linkedin_json, '--json')
-        self.assert_success(result)
-        document = json.loads(result.stdout)
-        self.assertEqual(document['linkedin']['name'], 'Grace Hopper')
-        self.assertEqual(document['linkedin']['experiences'][0]['organization'], 'US Navy')
-        self.assertEqual([request['url'] for request in self.requests()],
-                         ['https://api.github.com/users/octocat', 'https://github.com/octocat'])
-        self.assertNotIn('linkedin.com/in', ' '.join(r['url'] for r in self.requests()))
-
-        result = self.run_cli('linkedin', '--linkedin-json', linkedin_json)
-        self.assert_success(result)
-        self.assertIn('Grace Hopper', result.stdout)
-        self.assertIn('Rear Admiral at US Navy (1943 - 1986)', result.stdout)
-
-        # Cached GitHub plus --offline must not touch linkedin.com.
+    def test_show_offline_skips_linkedin(self):
         self.assert_success(self.run_cli('show', 'octocat'))
         before = len(self.requests())
         result = self.run_cli('show', 'octocat',
@@ -515,7 +594,6 @@ class PfetchTests(unittest.TestCase):
         self.assertEqual(len(self.requests()), before)
 
     def test_show_continues_when_optional_sources_fail(self):
-        linkedin_json = str(FIXTURES / 'linkedin.json')
         result = self.run_cli('show', 'octocat',
                               '--linkedin', 'https://www.linkedin.com/in/janedoe',
                               '--website', 'https://example.dev',
@@ -526,17 +604,12 @@ class PfetchTests(unittest.TestCase):
         self.assertIn('continuing without LinkedIn data', result.stderr)
         self.assertIn('continuing without website data', result.stderr)
 
-        result = self.run_cli('show', 'octocat', '--linkedin-json', linkedin_json,
-                              '--website', 'https://example.dev', TEST_WEBSITE_STATUS='500')
+        result = self.run_cli('show', 'octocat', '--linkedin', '/in/janedoe',
+                              '--website', 'https://example.dev', TEST_WEBSITE_STATUS='500',
+                              TEST_LINKEDIN_BODY=self.fixture('linkedin.html'))
         self.assert_success(result)
-        self.assertIn('Grace Hopper', result.stdout)
+        self.assertIn('Jane Doe', result.stdout)
         self.assertIn('continuing without website data', result.stderr)
-
-        bad = self.base / 'bad.json'
-        bad.write_text('not json')
-        result = self.run_cli('show', 'octocat', '--linkedin-json', str(bad))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('not valid JSON', result.stderr)
 
     def assert_self_contained_html(self, document):
         lowered = document.lower()
@@ -580,25 +653,156 @@ class PfetchTests(unittest.TestCase):
         self.assert_self_contained_html(partial.read_text())
 
     def test_export_escapes_untrusted_text(self):
-        evil = self.base / 'evil.json'
-        evil.write_text(json.dumps({
-            'name': 'Evil <b>',
-            'headline': 'Hi \x1b[31m <script>alert(1)</script>',
-        }))
-        result = self.run_cli('show', 'octocat', '--linkedin-json', str(evil), '--json')
+        body = ('<h1 class="top-card-layout__title">Evil &lt;b&gt;</h1>'
+                '<h2 class="top-card-layout__headline">'
+                'Hi \x1b[31m &lt;script&gt;alert(1)&lt;/script&gt;</h2>')
+        result = self.run_cli('show', 'octocat', '--linkedin', '/in/evil', '--json',
+                              TEST_LINKEDIN_BODY=body)
         self.assert_success(result)
         document = json.loads(result.stdout)
         self.assertNotIn('\x1b', document['linkedin']['headline'])
 
         output = self.base / 'evil.html'
-        result = self.run_cli('export', 'octocat', '--linkedin-json', str(evil),
-                              '--html', str(output))
+        result = self.run_cli('export', 'octocat', '--linkedin', '/in/evil',
+                              '--html', str(output), TEST_LINKEDIN_BODY=body)
         self.assert_success(result)
         html_text = output.read_text()
         self.assertNotIn('<script', html_text.lower())
         self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', html_text)
         self.assertIn('Evil &lt;b&gt;', html_text)
         self.assert_self_contained_html(html_text)
+
+    def write_resume_pdf(self, path, stream):
+        objects = [
+            b'<< /Type /Catalog /Pages 2 0 R >>',
+            b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+            b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
+            b'/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+            b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica '
+            b'/Encoding /WinAnsiEncoding >>',
+            f'<< /Length {len(stream)} >>\nstream\n'.encode() + stream + b'\nendstream',
+        ]
+        pdf = bytearray(b'%PDF-1.4\n')
+        offsets = [0]
+        for number, obj in enumerate(objects, 1):
+            offsets.append(len(pdf))
+            pdf.extend(f'{number} 0 obj\n'.encode() + obj + b'\nendobj\n')
+        xref = len(pdf)
+        pdf.extend(f'xref\n0 {len(offsets)}\n0000000000 65535 f \n'.encode())
+        for offset in offsets[1:]:
+            pdf.extend(f'{offset:010} 00000 n \n'.encode())
+        pdf.extend(f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\n'
+                   f'startxref\n{xref}\n%%EOF\n'.encode())
+        path.write_bytes(pdf)
+
+    @unittest.skipUnless(shutil.which('pdftotext'), 'Poppler pdftotext unavailable')
+    def test_resume_pdf_profile_and_terminal_are_local(self):
+        path = self.base / '-resume; Ada Lovelace.pdf'
+        lines = [
+            'Ada Lovelace',
+            'Research Engineer',
+            'ada@example.net | +44 20 7946 0958 | linkedin.com/in/ada',
+            'Location: London, UK | https://ada.example',
+            '',
+            'Professional Summary',
+            'Designs analytical computation systems.',
+            '',
+            'Work Experience',
+            'Senior Researcher',
+            'Analytical Engines',
+            'Jan 2021 - Present',
+            'Led review of numerical methods.',
+            '',
+            'Research Assistant at Mathematics Lab (2018 - 2020)',
+            '- Documented computation workflows.',
+            '',
+            'Education',
+            'M.Sc. Mathematics | Example University',
+            '2016 - 2018',
+            '',
+            'Technical Skills: Python; Numerical Analysis | Typesetting',
+            '- Technical Writing',
+            'Publications',
+            'A report on computation',
+        ]
+        stream = bytearray(b'BT /F1 11 Tf 13 TL 54 742 Td\n')
+        for line in lines:
+            escaped = line.replace('\\', '\\\\').replace('(', r'\(').replace(')', r'\)')
+            stream.extend(f'({escaped}) Tj T*\n'.encode())
+        stream.extend(b'ET')
+        self.write_resume_pdf(path, stream)
+
+        result = self.run_cli('resume', str(path), '--json')
+        self.assert_success(result)
+        profile = json.loads(result.stdout)
+        self.assertEqual(profile['name'], 'Ada Lovelace')
+        self.assertEqual(profile['headline'], 'Research Engineer')
+        self.assertEqual(profile['location'], 'London, UK')
+        self.assertEqual(profile['email'], 'ada@example.net')
+        self.assertEqual(profile['phone'], '+44 20 7946 0958')
+        self.assertEqual(profile['website'], 'https://ada.example')
+        self.assertEqual(profile['links'], ['https://linkedin.com/in/ada'])
+        self.assertEqual(profile['about'], 'Designs analytical computation systems.')
+        self.assertEqual(profile['experiences'], [
+            {'title': 'Senior Researcher', 'organization': 'Analytical Engines',
+             'dates': 'Jan 2021 - Present', 'description': 'Led review of numerical methods.'},
+            {'title': 'Research Assistant', 'organization': 'Mathematics Lab',
+             'dates': '2018 - 2020', 'description': 'Documented computation workflows.'},
+        ])
+        self.assertEqual(profile['education'], [
+            {'school': 'Example University', 'degree': 'M.Sc. Mathematics', 'dates': '2016 - 2018'},
+        ])
+        self.assertEqual(profile['skills'],
+                         ['Python', 'Numerical Analysis', 'Typesetting', 'Technical Writing'])
+
+        result = self.run_cli('resume', str(path))
+        self.assert_success(result)
+        for expected in ('Ada Lovelace', 'Senior Researcher at Analytical Engines (Jan 2021 - Present)',
+                         'Led review of numerical methods.', 'M.Sc. Mathematics, Example University',
+                         'Skills:', 'Technical Writing'):
+            self.assertIn(expected, result.stdout)
+        self.assertEqual(self.requests(), [])
+
+    def test_resume_rejects_non_pdf_and_non_local_inputs(self):
+        path = self.base / 'fake.pdf'
+        path.write_text('plain text, not a PDF')
+        result = self.run_cli('resume', str(path), '--json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not a valid PDF', result.stderr)
+        self.assertEqual(result.stdout, '')
+
+        fifo = self.base / 'pipe.pdf'
+        os.mkfifo(fifo)
+        result = self.run_cli('resume', str(fifo), '--json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('must be a regular file', result.stderr)
+        self.assertEqual(result.stdout, '')
+
+        for path in (self.base / 'missing.pdf', 'https://example.org/resume.pdf'):
+            with self.subTest(path=path):
+                result = self.run_cli('resume', str(path), '--json')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('PDF', result.stderr)
+                self.assertEqual(result.stdout, '')
+        self.assertEqual(self.requests(), [])
+
+    @unittest.skipUnless(shutil.which('pdftotext'), 'Poppler pdftotext unavailable')
+    def test_resume_reports_malformed_and_image_only_pdfs(self):
+        malformed = self.base / 'malformed.pdf'
+        malformed.write_bytes(b'%PDF-1.4\nincomplete')
+        result = self.run_cli('resume', str(malformed), '--json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('could not extract text', result.stderr)
+        self.assertEqual(result.stdout, '')
+
+        scan = self.base / 'scan.pdf'
+        self.write_resume_pdf(scan, b'q 100 0 0 100 54 600 cm\n'
+                                    b'BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID\n00>\nEI\nQ')
+        result = self.run_cli('resume', str(scan), '--json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('OCR', result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(self.requests(), [])
 
 
 if __name__ == '__main__':

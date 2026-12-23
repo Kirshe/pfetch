@@ -39,11 +39,6 @@ Consequences documented for users:
   `show`/`export` the remaining sources are still rendered.
 - Automated scraping can violate LinkedIn's User Agreement and may lead to rate limits or
   account restrictions. Use it only where you accept that risk.
-- `--linkedin-json FILE` is the ToS-safe alternative: supply profile data yourself
-  (for example from a data export or manual notes) and pfetch never contacts
-  linkedin.com. Schema: `name`, `headline`, `location`, `about`, `experiences`
-  (`title`, `organization`, `dates`, `description`), `education` (`school`, `degree`,
-  `dates`), `email`, `phone`, `website`, `links`.
 - LinkedIn has no public API for looking up arbitrary public profiles; its API only
   exposes the signed-in member's own limited profile via OpenID Connect.
 
