@@ -64,7 +64,8 @@ elif 'linkedin.com/' in url:
     if os.environ.get('TEST_LINKEDIN_FAIL'):
         sys.exit(7)
     output.write_text(os.environ.get('TEST_LINKEDIN_BODY', ''))
-    print(os.environ.get('TEST_LINKEDIN_STATUS', '200'), end='')
+    print(os.environ.get('TEST_LINKEDIN_STATUS', '200'))
+    print(os.environ.get('TEST_LINKEDIN_EFFECTIVE_URL', url), end='')
 elif url.startswith('https://avatars.githubusercontent.com/'):
     def chunk(kind, data):
         return struct.pack('!I', len(data)) + kind + data + struct.pack('!I', zlib.crc32(kind + data))
@@ -108,7 +109,8 @@ class PfetchTests(unittest.TestCase):
                     'TEST_CHAFA_FAIL', 'NO_COLOR', 'TMUX', 'STY', 'TERM_PROGRAM',
                     'KITTY_WINDOW_ID', 'ITERM_SESSION_ID', 'TEST_PINNED_HTML',
                     'TEST_PINNED_STATUS', 'TEST_PINNED_FAIL', 'TEST_LINKEDIN_BODY',
-                    'TEST_LINKEDIN_STATUS', 'TEST_LINKEDIN_FAIL', 'TEST_WEBSITE_BODY',
+                    'TEST_LINKEDIN_STATUS', 'TEST_LINKEDIN_FAIL', 'TEST_LINKEDIN_EFFECTIVE_URL',
+                    'TEST_WEBSITE_BODY',
                     'TEST_WEBSITE_STATUS', 'TEST_WEBSITE_FAIL'):
             self.env.pop(key, None)
         self.script('curl', CURL)
@@ -473,7 +475,8 @@ class PfetchTests(unittest.TestCase):
         self.assertFalse(requests[0]['authenticated'])
 
         result = self.run_cli('linkedin', '/in/janedoe/?trk=example', '--json',
-                              TEST_LINKEDIN_BODY=body)
+                              TEST_LINKEDIN_BODY=body,
+                              TEST_LINKEDIN_EFFECTIVE_URL='https://de.linkedin.com/in/JaneDoe/?trk=guest')
         self.assert_success(result)
         self.assertEqual(self.requests()[-1]['url'], 'https://www.linkedin.com/in/janedoe')
         data = json.loads(result.stdout)
@@ -502,8 +505,9 @@ class PfetchTests(unittest.TestCase):
             ({'TEST_LINKEDIN_STATUS': '999'}, 'denied'),
             ({'TEST_LINKEDIN_STATUS': '404'}, 'not found'),
             ({'TEST_LINKEDIN_FAIL': '1'}, 'request failed'),
-            ({'TEST_LINKEDIN_BODY': '<html><body>Sign in to LinkedIn</body></html>'}, 'public profile'),
-            ({'TEST_LINKEDIN_BODY': '<html><body>nothing here</body></html>'}, 'public profile'),
+            ({'TEST_LINKEDIN_EFFECTIVE_URL': 'https://www.linkedin.com/authwall?trk=guest'}, 'login wall'),
+            ({'TEST_LINKEDIN_BODY': '<h1>Sign in to LinkedIn</h1><a href="https://example.com">Help</a>'},
+             'no usable public profile data'),
         ]
         for changes, message in cases:
             with self.subTest(changes=changes):
@@ -512,6 +516,30 @@ class PfetchTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertIn('pfetch:', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
+
+    def test_linkedin_rejects_mismatched_identity(self):
+        body = self.fixture('linkedin.html')
+        cases = [
+            (body, 'https://www.linkedin.com/in/another', 'different public profile'),
+            (body, 'https://example.com/in/janedoe', 'outside the requested public profile'),
+            (body.replace('/in/janedoe/', '/in/another/'),
+             'https://www.linkedin.com/in/janedoe', 'canonical URL does not match'),
+        ]
+        for page, effective_url, message in cases:
+            with self.subTest(message=message):
+                result = self.run_cli('linkedin', '/in/janedoe', '--json',
+                                      TEST_LINKEDIN_BODY=page,
+                                      TEST_LINKEDIN_EFFECTIVE_URL=effective_url)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(message, result.stderr)
+
+        result = self.run_cli('show', 'octocat', '--linkedin', '/in/janedoe', '--json',
+                              TEST_LINKEDIN_BODY=body,
+                              TEST_LINKEDIN_EFFECTIVE_URL='https://www.linkedin.com/in/another')
+        self.assert_success(result)
+        self.assertEqual(set(json.loads(result.stdout)), {'github'})
+        self.assertIn('continuing without LinkedIn data', result.stderr)
 
     def test_website_terminal_and_json(self):
         body = self.fixture('website.html')

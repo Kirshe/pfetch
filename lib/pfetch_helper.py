@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, unquote_to_bytes, urljoin, urlparse
 
 PROG = 'pfetch'
 
@@ -152,6 +152,18 @@ def is_linkedin_url(url):
 
 # ---------------------------------------------------------------- URLs
 
+def linkedin_profile_slug(url, base=''):
+    try:
+        parsed = urlparse(urljoin(base, url))
+        host = parsed.hostname or ''
+    except ValueError:
+        return None
+    if parsed.scheme not in ('http', 'https') or not re.fullmatch(r'([a-z]{2,3}\.)?linkedin\.com', host):
+        return None
+    match = re.fullmatch(r'/in/([A-Za-z0-9][A-Za-z0-9_%\-]{0,199})/*', parsed.path)
+    return match[1] if match else None
+
+
 def cmd_linkedin_url(args):
     if len(args) != 1:
         die('linkedin-url requires one argument')
@@ -163,19 +175,9 @@ def cmd_linkedin_url(args):
         raw = 'https://www.linkedin.com/' + raw.lstrip('/')
     elif '://' not in raw:
         raw = 'https://' + raw
-    try:
-        parsed = urlparse(raw)
-        host = (parsed.hostname or '').lower()
-    except ValueError:
+    slug = linkedin_profile_slug(raw)
+    if slug is None:
         die(expected)
-    if parsed.scheme not in ('http', 'https') or not re.fullmatch(r'([a-z]{2,3}\.)?linkedin\.com', host):
-        die(expected)
-    path = parsed.path.rstrip('/')
-    if not path.startswith('/in/'):
-        die(expected)
-    slug = path[4:]
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_\-%]{0,199}', slug):
-        die('invalid LinkedIn profile address')
     sys.stdout.write(f'https://www.linkedin.com/in/{slug}\n')
 
 
@@ -356,6 +358,7 @@ class LinkedInParser(HTMLParser):
         self.capture = None
         self.script = None
         self.jsonld_texts = []
+        self.canonical_url = ''
 
     def _section_key(self):
         return ' '.join(key for _, key in self.sections).lower()
@@ -366,6 +369,10 @@ class LinkedInParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if tag in VOID_TAGS:
+            if tag == 'link' and not self.canonical_url:
+                attributes = dict(attrs)
+                if 'canonical' in (attributes.get('rel') or '').lower().split():
+                    self.canonical_url = (attributes.get('href') or '').strip()
             return
         self.level += 1
         attributes = dict(attrs)
@@ -394,7 +401,7 @@ class LinkedInParser(HTMLParser):
         if self.items:
             _, kind, item = self.items[-1]
             self._start_item_capture(tag, cls, item, kind)
-        elif tag == 'h1' and not self.name:
+        elif tag == 'h1' and not self.name and ('top-card' in cls or self._in_section('top-card')):
             self._start('name', 300)
         elif 'headline' in cls and not self.headline:
             self._start('headline', 300)
@@ -557,7 +564,7 @@ def merge_persons(persons):
     merged = {
         'name': None, 'headline': None, 'description': None,
         'location': None, 'organizations': [], 'schools': [],
-        'links': [], 'emails': [], 'phones': [], 'website': None, 'url': None,
+        'links': [], 'emails': [], 'phones': [], 'website': None,
     }
     for person in persons:
         address = person.get('address')
@@ -587,7 +594,6 @@ def merge_persons(persons):
             'description': text_value(person.get('description'), 4000),
             'location': location,
             'website': url if url and not is_linkedin_url(url) else None,
-            'url': url or None,
         }
         for key, value in fields.items():
             if not merged[key] and value:
@@ -667,12 +673,32 @@ def normalize_education(entry):
     }
 
 
-def parse_linkedin_html(raw, profile_url=''):
+def parse_linkedin_html(raw, profile_url, effective_url):
+    expected = unquote_to_bytes(linkedin_profile_slug(profile_url)).lower()
+
+    def matches(slug):
+        return slug is not None and unquote_to_bytes(slug).lower() == expected
+
+    effective_slug = linkedin_profile_slug(effective_url)
+    if effective_slug is None:
+        path = urlparse(effective_url).path.rstrip('/')
+        if is_linkedin_url(effective_url) and (
+            path in ('/authwall', '/login', '/uas/login') or path.startswith('/checkpoint/')
+        ):
+            die('LinkedIn redirected to a login wall instead of a public profile')
+        die('LinkedIn redirected outside the requested public profile')
+    if not matches(effective_slug):
+        die('LinkedIn redirected to a different public profile')
+
     parser = LinkedInParser()
     parser.feed(raw)
     parser.close()
-    persons = extract_persons(parser.jsonld_texts)
-    ld = merge_persons(persons)
+    if parser.canonical_url and not matches(linkedin_profile_slug(parser.canonical_url, effective_url)):
+        die('LinkedIn page canonical URL does not match the requested public profile')
+    ld = merge_persons(extract_persons(parser.jsonld_texts))
+    name = parser.name or ld['name']
+    if not name:
+        die('LinkedIn returned no usable public profile data')
     experiences = parser.experiences
     if not experiences:
         experiences = [normalize_experience({'organization': org}) for org in ld['organizations']]
@@ -690,9 +716,7 @@ def parse_linkedin_html(raw, profile_url=''):
     links = list(parser.links)
     for value in ld['links']:
         add_unique(links, value)
-    if profile_url:
-        canonical = profile_url.rstrip('/')
-        links = [link for link in links if link.rstrip('/') != canonical]
+    links = [link for link in links if link.rstrip('/') != profile_url]
     website = ld['website']
     if not website:
         for link in links:
@@ -706,9 +730,9 @@ def parse_linkedin_html(raw, profile_url=''):
                                                 for marker in ('contact info', 'sign in', 'join now'))):
         location = ''
     location = location or ld['location'] or None
-    doc = {
-        'url': profile_url or ld['url'] or '',
-        'name': parser.name or ld['name'] or None,
+    return {
+        'url': profile_url,
+        'name': name,
         'headline': parser.headline or ld['headline'] or None,
         'location': location,
         'about': parser.about or ld['description'] or None,
@@ -719,24 +743,13 @@ def parse_linkedin_html(raw, profile_url=''):
         'website': website,
         'links': links[:30],
     }
-    if not any((doc['name'], doc['headline'], doc['location'], doc['about'],
-                doc['experiences'], doc['education'],
-                doc['email'], doc['phone'], doc['website'], doc['links'])):
-        low = raw.lower()
-        if any(marker in low for marker in ('authwall', 'sign in', 'join now', 'linkedin login')):
-            die('LinkedIn did not return a public profile (login wall); '
-                'the profile may be private or automated access is blocked')
-        die('could not find public profile data in the LinkedIn page; '
-            'the profile may not be public')
-    return doc
 
 
 def cmd_linkedin_html(args):
-    if len(args) not in (1, 2):
-        die('linkedin-html requires html-file [profile-url]')
-    raw = read_file(args[0])
-    url = args[1] if len(args) == 2 else ''
-    emit_json(parse_linkedin_html(raw, url))
+    if len(args) != 3:
+        die('linkedin-html requires html-file profile-url effective-url')
+    path, profile_url, effective_url = args
+    emit_json(parse_linkedin_html(read_file(path), profile_url, effective_url))
 
 
 # ---------------------------------------------------------------- Résumé

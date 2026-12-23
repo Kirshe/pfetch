@@ -1,25 +1,10 @@
 # pfetch
 
-A small Bash + Python CLI that shows a person's public profile in your terminal:
-GitHub (with avatar, contact fields, and optional pinned repositories and recent
-commits), a public LinkedIn profile, a local résumé PDF, or a personal website.
-It can merge public profiles and export them as a single self-contained HTML file.
+`pfetch` shows GitHub profiles, public LinkedIn pages, text-based résumé PDFs,
+and personal websites in your terminal. Use `--json` for structured output,
+or merge online sources into a single self-contained HTML file.
 
-```text
-       .::---::.                  The Octocat @octocat
-     .+########+.                 ------------------------------
-     ###########                 Bio:       Hello world
-      #########                  Company:   @github
-       +#####+                   Location:  San Francisco
-                                 Website:   https://github.blog
-                                 Repos:     8
-                                 Followers: 100
-                                 Following: 9
-                                 Joined:    2011-01-25
-                                 GitHub:    https://github.com/octocat
-```
-
-Illustrative output; actual avatars and profile values come from GitHub.
+![Terminal demo: expanded GitHub profile and public LinkedIn lookup](docs/demo.gif)
 
 ## Install
 
@@ -36,16 +21,16 @@ sudo apt install curl jq python3 chafa
 brew install jq chafa
 
 # Run from this checkout
-./pfetch octocat
+./pfetch git octocat
 
 # Or install to ~/.local/bin (ensure it is on your PATH)
 make install
-pfetch octocat
+pfetch git octocat
 ```
 
-`make install` installs `pfetch` and its helper module under
-`$(PREFIX)/lib/pfetch_helper.py`; `make install PREFIX=/usr/local` chooses
-another destination and `make uninstall` removes both files.
+`make install` puts `pfetch` in `$(PREFIX)/bin` and its helper in
+`$(PREFIX)/bin/lib`. Set `PREFIX=/usr/local` to install system-wide, or use
+`make uninstall` to remove both files.
 Linux and macOS are the intended platforms; Windows needs WSL or a compatible
 Unix environment.
 
@@ -112,10 +97,15 @@ profile URL. `--linkedin` accepts the same forms in `show` and `export`. The
 command displays name, headline, location, about, experience, education, and
 contact links using JSON-LD and rendered profile sections.
 
-Live requests use a Chrome user agent and request HTML in English. LinkedIn
-can still return HTTP 999/403/429, a login wall, or different markup. A blocked
-standalone lookup exits non-zero; in `show`/`export` it warns and the other
-sources still render.
+LinkedIn can refuse guest access (HTTP 999/403/429), redirect to a login wall,
+or return a page without usable profile data. An HTTP 999 does not establish
+that a profile is private or missing. `pfetch` checks the final URL and, when
+present, the page's canonical URL against the requested profile. A failed
+standalone lookup exits non-zero; `show` and `export` still render other
+sources.
+
+If LinkedIn offers [Save to PDF](https://www.linkedin.com/help/linkedin/answer/a541960)
+for a profile you can view, you can pass the saved file to `pfetch resume`.
 
 **ToS note:** LinkedIn's User Agreement §8.2 prohibits scripts, robots, or
 crawlers from scraping profiles, and its `robots.txt` disallows `/` for generic
@@ -138,9 +128,8 @@ profile links, and same-site contact/about links resolved to absolute URLs.
 ### Merged profile and HTML export
 
 `pfetch show` fetches GitHub (including pinned repositories) and merges any
-`--linkedin` and `--website` sources. `--offline` uses
-the cached GitHub profile and skips LinkedIn and website lookups. `--json`
-emits a combined document:
+`--linkedin` and `--website` sources. `--offline` uses the cached GitHub profile
+and skips LinkedIn and website lookups. `--json` emits a combined document:
 `{ "github": {...}, "linkedin": {...}, "website": {...} }` with only the
 successful sources present.
 

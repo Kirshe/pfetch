@@ -335,23 +335,24 @@ build_github_doc() {
 }
 
 try_fetch_linkedin() {
-    local url=$1 out=$2 page=$work_dir/linkedin-source.html status=000
-    if ! status=$(curl --disable --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 3 \
+    local url=$1 out=$2 page=$work_dir/linkedin-source.html response status
+    if ! response=$(curl --disable --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 3 \
         --connect-timeout 5 --max-time 20 --max-filesize 5242880 --compressed \
         --user-agent 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36' \
         --header 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
         --header 'Accept-Language: en-US,en;q=0.9' \
-        --output "$page" --write-out '%{http_code}' "$url"); then
+        --output "$page" --write-out '%{http_code}\n%{url_effective}' "$url"); then
         warn 'LinkedIn request failed; check the network connection and try again'
         return 1
     fi
+    status=${response%%$'\n'*}
     case "$status" in
         200) ;;
         404) warn "LinkedIn profile not found or not public: $url"; return 1 ;;
         401|403|429|999) warn "LinkedIn denied automated access (HTTP $status)"; return 1 ;;
         *) warn "LinkedIn returned HTTP $status"; return 1 ;;
     esac
-    python3 "$helper" linkedin-html "$page" "$url" > "$out"
+    python3 "$helper" linkedin-html "$page" "$url" "${response#*$'\n'}" > "$out"
 }
 
 try_fetch_website() {
